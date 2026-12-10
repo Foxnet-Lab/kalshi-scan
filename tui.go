@@ -201,6 +201,11 @@ func (t *TUI) render() {
 		}
 	}
 
+	// Live feed observations
+	obs := snap["observations"].(map[string]FeedObservation)
+	if len(obs) > 0 {
+		b.WriteString(t.feedSubTable(w, obs))
+	}
 	// Event tail
 	tail := make([]AgentEvent, len(t.tail))
 	copy(tail, t.tail)
@@ -320,4 +325,29 @@ func mathAbs(x float64) float64 {
 		return -x
 	}
 	return x
+}
+
+// Feed observation summary sub-table for the TUI dashboard.
+func (t *TUI) feedSubTable(w int, obsMap map[string]FeedObservation) string {
+	if len(obsMap) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(obsMap))
+	for k := range obsMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	n := len(keys)
+	if n > 4 {
+		n = 4
+	}
+	var b strings.Builder
+	b.WriteString(t.subRule(w, "live feed observations"))
+	for i := 0; i < n; i++ {
+		o := obsMap[keys[i]]
+		age := time.Since(o.Timestamp).Round(time.Second)
+		line := fmt.Sprintf("  %-14s %-10s val=%10.2f age=%s", truncStr(o.FeedID, 14), truncStr(o.Key, 10), o.Value, age)
+		b.WriteString(t.fit(line, w))
+	}
+	return b.String()
 }
