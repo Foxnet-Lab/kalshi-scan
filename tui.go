@@ -30,6 +30,7 @@ import (
 //     erases the stale block and re-pins).
 
 type TUI struct {
+	store    VectorStore
 	space    *AgentSpace
 	events   chan AgentEvent
 	mu       sync.Mutex
@@ -46,9 +47,10 @@ type TUI struct {
 	lastLines              int
 }
 
-func NewTUI(space *AgentSpace, enabled bool) *TUI {
+func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 	t := &TUI{
 		space:   space,
+		store:   store,
 		events:  space.Subscribe(200),
 		maxTail: 6,
 		start:   time.Now().UTC(),
@@ -158,6 +160,10 @@ func (t *TUI) render() {
 	b.WriteString(t.kvRow(w, "signals / books", fmt.Sprintf("%d / %d",
 		len(snap["signals"].(map[string]EnrichedSignal)), len(snap["books"].(map[string]BookSnapshot)))))
 	b.WriteString(t.kvRow(w, "orders placed/pulled/filled", fmt.Sprintf("%d / %d / %d", t.placed, t.pulled, t.filled)))
+	if t.store != nil {
+		brier, n := BrierScore(t.store)
+		b.WriteString(t.kvRow(w, "vector store (vectors / brier)", fmt.Sprintf("%d / %.4f (%d held)", t.store.Count(), brier, n)))
+	}
 
 	// Orders summary
 	orders := snap["orders"].(map[string]*ManagedOrder)

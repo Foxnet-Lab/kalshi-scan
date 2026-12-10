@@ -193,11 +193,17 @@ func runDualAgentMode(o dualAgentOpts) {
 	// Optional live dashboard. Renders at the bottom of the terminal without
 	// touching the log stream; silently disabled on non-TTY or --tui=false.
 	var tui *TUI
+	var store VectorStore
+	if o.vectorStore != "" {
+		ms := NewMemoryVectorStore()
+		_ = ms.Load(o.vectorStore)
+		store = ms
+	}
 	if o.tui {
-		tui = NewTUI(space, true)
+		tui = NewTUI(space, store, true)
 		if tui.enabled {
 			go tui.Pump()
-			go tui.RenderLoop(1 * time.Second)
+			go tui.RenderLoop(500 * time.Millisecond)
 			fmt.Println("TUI: live dashboard active (disable with --tui=false)")
 		}
 	}
