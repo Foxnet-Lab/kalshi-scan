@@ -152,20 +152,10 @@ func (t *TUI) render() {
 	}
 
 	snap := t.space.Snapshot()
-	var b strings.Builder
+	uptime := time.Since(t.start).Round(time.Second).String()
+	sigsCount := len(snap["signals"].(map[string]EnrichedSignal))
+	booksCount := len(snap["books"].(map[string]BookSnapshot))
 
-	b.WriteString("\r\n")
-	b.WriteString(t.rule(w, "LIVE DASHBOARD"))
-	b.WriteString(t.kvRow(w, "System Uptime", time.Since(t.start).Round(time.Second).String()))
-	b.WriteString(t.kvRow(w, "Active Signals / Books", fmt.Sprintf("%d / %d",
-		len(snap["signals"].(map[string]EnrichedSignal)), len(snap["books"].(map[string]BookSnapshot)))))
-	b.WriteString(t.kvRow(w, "Order Activity (Placed/Pulled/Filled)", fmt.Sprintf("%d / %d / %d", t.placed, t.pulled, t.filled)))
-	if t.store != nil {
-		brier, n := BrierScore(t.store)
-		b.WriteString(t.kvRow(w, "Vector Database (Records / Brier)", fmt.Sprintf("%d / %.4f (%d held)", t.store.Count(), brier, n)))
-	}
-
-	// Orders summary
 	orders := snap["orders"].(map[string]*ManagedOrder)
 	resting, cancelled, filled := 0, 0, 0
 	for _, o := range orders {
@@ -178,9 +168,16 @@ func (t *TUI) render() {
 			filled++
 		}
 	}
-	b.WriteString(t.kvRow(w, "Resting Orders (Rest/Cxl/Fill)", fmt.Sprintf("%d / %d / %d", resting, cancelled, filled)))
 
-	// Top signals by |prob-0.5| (most interesting first), compact
+	brier, held := 0.0, 0
+	if t.store != nil {
+		brier, held = BrierScore(t.store)
+	}
+	storeCount := 0
+	if t.store != nil {
+		storeCount = t.store.Count()
+	}
+
 	sig := snap["signals"].(map[string]EnrichedSignal)
 	keys := make([]string, 0, len(sig))
 	for k := range sig {
@@ -189,36 +186,25 @@ func (t *TUI) render() {
 	sort.Slice(keys, func(i, j int) bool {
 		return mathAbs(sig[keys[i]].TrueProbYES-0.5) > mathAbs(sig[keys[j]].TrueProbYES-0.5)
 	})
-	n := len(keys)
-	if n > 6 {
-		n = 6
+	var topSigs []struct {
+		Ticker string
+		S      EnrichedSignal
 	}
-	if n > 0 {
-		b.WriteString(t.subRule(w, "top signals"))
-		for i := 0; i < n; i++ {
-			s := sig[keys[i]]
-			b.WriteString(t.sigRow(w, keys[i], s))
-		}
+	n := len(keys)
+	if n > 5 {
+		n = 5
+	}
+	for i := 0; i < n; i++ {
+		topSigs = append(topSigs, struct {
+			Ticker string
+			S      EnrichedSignal
+		}{keys[i], sig[keys[i]]})
 	}
 
-	// Live feed observations
-	obs := snap["observations"].(map[string]FeedObservation)
-	if len(obs) > 0 {
-		b.WriteString(t.feedSubTable(w, obs))
-	}
-	// Event tail
 	tail := make([]AgentEvent, len(t.tail))
 	copy(tail, t.tail)
-	if len(tail) > 0 {
-		b.WriteString(t.subRule(w, "event tail"))
-		for i := len(tail) - 1; i >= 0; i-- {
-			ev := tail[i]
-			line := fmt.Sprintf("  %-13s %-8s %s", string(ev.Type), truncStr(ev.Ticker, 24), ev.Timestamp.Format("15:04:05"))
-			b.WriteString(t.fit(line, w))
-		}
-	}
 
-	out := b.String()
+	out := renderBadassDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
 	// Erase the previous block, then re-draw pinned at the bottom.
 	if t.lastLines > 0 {
