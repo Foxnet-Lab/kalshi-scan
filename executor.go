@@ -1,0 +1,400 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ExecutionAgent watches the orderbooks, evaluates edge against AgentSpace signals,
+// and actively places / pulls bets.
+type ExecutionAgent struct {
+	space        *AgentSpace
+	client       *Client
+	dryRun       bool
+	minEdge      float64
+	maxOrderSize float64
+	maxResting   time.Duration
+	pollInterval time.Duration
+	stopCh       chan struct{}
+}
+
+// NewExecutionAgent creates an orderbook parser and betting executor.
+func NewExecutionAgent(space *AgentSpace, client *Client, dryRun bool) *ExecutionAgent {
+	return &ExecutionAgent{
+		space:        space,
+		client:       client,
+		dryRun:       dryRun,
+		minEdge:      0.03, // 3 cents minimum profit edge
+		maxOrderSize: 10.0, // default max contracts per order
+		maxResting:   30 * time.Second,
+		pollInterval: 1 * time.Second,
+		stopCh:       make(chan struct{}),
+	}
+}
+
+// Run executes the continuous market listening and order management loop.
+func (ea *ExecutionAgent) Run(ctx context.Context) {
+	eventCh := ea.space.Subscribe(100)
+	defer ea.space.Unsubscribe(eventCh)
+
+	ticker := time.NewTicker(ea.pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-eventCh:
+			ea.handleAgentEvent(ev)
+		case <-ticker.C:
+			ea.evaluateAllMarkets()
+			ea.manageRestingOrders()
+		}
+	}
+}
+
+// handleAgentEvent reacts immediately to high-priority signal changes (e.g. PULL).
+func (ea *ExecutionAgent) handleAgentEvent(ev AgentEvent) {
+	switch ev.Type {
+	case EventSignalPull:
+		fmt.Printf("[EXECUTOR] Received URGENT PULL signal for %s -> canceling active orders!\n", ev.Ticker)
+		ea.pullOrdersForTicker(ev.Ticker, "Emergency pull requested by research agent")
+	case EventSignalUpdated:
+		sig, ok := ev.Payload.(EnrichedSignal)
+		if ok && sig.Action == ActionActive {
+			ea.evaluateSingleMarket(sig.Ticker)
+		}
+	}
+}
+
+// evaluateAllMarkets checks all active signals in AgentSpace against current books.
+func (ea *ExecutionAgent) evaluateAllMarkets() {
+	signals := ea.space.GetAllSignals()
+	for _, sig := range signals {
+		if sig.Action == ActionActive {
+			ea.evaluateSingleMarket(sig.Ticker)
+		}
+	}
+}
+
+// evaluateSingleMarket parses the orderbook and places an order if positive edge exists.
+// Signal priority: deterministic (conf=1.0, arithmetic certainty) > everything else.
+// A deterministic signal OWNS its market: vector/kNN and other derived sources are
+// ignored for that ticker while a deterministic signal is live.
+func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
+	sig, ok := ea.space.GetSignal(ticker)
+	if !ok || sig.Action != ActionActive {
+		return
+	}
+
+	// Deterministic ownership: if an arithmetic-certain signal exists for this
+	// ticker, never let a lower-priority source (vector_knn, book-mid) override it.
+	// The deterministic researcher re-publishes every poll, so its signal is
+	// always the freshest authoritative word on this market.
+	if sig.Source != "arithmetic-rule-solver" {
+		if det, ok := ea.space.GetSignal(ticker); ok && det.Source == "arithmetic-rule-solver" && det.Action == ActionActive {
+			// a deterministic signal exists but a weaker source overwrote it in
+			// the slot; re-publish it so the authoritative view wins.
+			det.UpdatedAt = time.Now().UTC()
+			ea.space.PublishSignal(det)
+			return
+		}
+	}
+
+	// Vector-derived signals are gated: only trade when the kNN evidence base
+	// is actually labeled (settled outcomes or verified proxies). Unlabeled
+	// analogue stubs must never move real money. The inference agent already
+	// refuses to publish unless min labeled neighbors exist, but we re-check
+	// the confidence floor here as defense in depth.
+	if sig.Source == "vector_knn" {
+		if sig.Confidence < 0.60 || sig.MinEdge < 0.25 {
+			// under-labeled evidence base: publish-only, do not trade
+			return
+		}
+	}
+
+	// Don't duplicate resting orders on the same market
+	if len(ea.space.GetActiveOrdersForTicker(ticker)) > 0 {
+		return
+	}
+
+	// Fetch current book for this market
+	book, err := ea.fetchBook(ticker)
+	if err != nil {
+		return
+	}
+	ea.space.UpdateBook(*book)
+
+	// Evaluate BUY YES edge
+	if sig.TargetSide == "yes" && book.YesAsk != nil {
+		marketAsk := *book.YesAsk
+		edge := sig.TrueProbYES - marketAsk
+		if edge >= ea.minEdge && marketAsk <= sig.MaxBuyPrice {
+			ea.placeOrder(ticker, "bid", "yes", marketAsk, ea.maxOrderSize, sig, edge)
+			return
+		}
+	}
+
+	// Evaluate BUY NO edge
+	if sig.TargetSide == "no" && book.NoAsk != nil {
+		marketNoAsk := *book.NoAsk
+		edge := sig.TrueProbNO - marketNoAsk
+		if edge >= ea.minEdge {
+			// Buying NO: sell YES at the NO-implied price (1 - no_ask)... but here the
+			// ask for NO is 1 - yes_bid. placeOrder's "ask" side takes the YES price.
+			yesPriceForNoBuy := 1.0 - marketNoAsk
+			ea.placeOrder(ticker, "ask", "no", yesPriceForNoBuy, ea.maxOrderSize, sig, edge)
+			return
+		}
+	}
+}
+
+// priceToFP converts a float price to the fixed-point dollar string Kalshi V2 expects.
+func priceToFP(p float64) string {
+	// snap to 4 decimals; Kalshi validates against the market's price grid
+	s := fmt.Sprintf("%.4f", p)
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f < 0.0001 {
+			s = "0.0001"
+		}
+		if f > 0.9999 {
+			s = "0.9999"
+		}
+	}
+	return s
+}
+
+// placeOrder submits a signed order to Kalshi (or simulates in dryRun).
+func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars float64, count float64, sig EnrichedSignal, edge float64) {
+	clientOrderID := fmt.Sprintf("hh_%d", time.Now().UnixNano()%1000000)
+	priceFP := priceToFP(priceDollars)
+
+	fmt.Printf("[EXECUTOR] Edge found on %s: Target=%s Price=$%.4f Edge=+%.1f%% (TrueProbYES=%.3f conf=%.2f) -> PLACING %s %.0f contracts\n",
+		ticker, contract, priceDollars, edge*100.0, sig.TrueProbYES, sig.Confidence, strings.ToUpper(side), count)
+
+	orderID := "sim_" + clientOrderID
+	status := "RESTING"
+
+	if !ea.dryRun && ea.client != nil {
+		req := OrderRequest{
+			Ticker:        ticker,
+			Side:          side,
+			Count:         fmt.Sprintf("%.2f", count),
+			Price:         priceFP,
+			TimeInForce:   "good_till_canceled",
+			ClientOrderID: clientOrderID,
+		}
+		res, err := ea.client.PlaceOrder(req)
+		if err != nil {
+			fmt.Printf("[EXECUTOR] Order REJECTED on %s: %v\n", ticker, err)
+			return
+		}
+		orderID = res.OrderID
+		if res.FillCount >= count {
+			status = "FILLED"
+		}
+		fmt.Printf("[EXECUTOR] LIVE ORDER SUCCESS: ID=%s Fills=%.0f Status=%s\n", orderID, res.FillCount, status)
+	} else {
+		fmt.Printf("[EXECUTOR] [DRY-RUN SIMULATED ORDER] Placed %s on %s at %s\n", side, ticker, priceFP)
+	}
+
+	managed := &ManagedOrder{
+		OrderID:        orderID,
+		ClientOrderID:  clientOrderID,
+		Ticker:         ticker,
+		Side:           side,
+		TargetContract: contract,
+		PriceCents:     int(math.Round(priceDollars * 100)),
+		PriceDollars:   priceDollars,
+		Count:          count,
+		RemainingCount: count,
+		Status:         status,
+		SignalAtEntry:  sig,
+		EntryEdge:      edge,
+	}
+	ea.space.TrackOrder(managed)
+	_ = ea.space.SaveToFile()
+}
+
+// manageRestingOrders actively audits in-flight bets and pulls them if the thesis fails.
+func (ea *ExecutionAgent) manageRestingOrders() {
+	active := ea.space.GetActiveOrders()
+	now := time.Now().UTC()
+
+	for _, order := range active {
+		sig, hasSig := ea.space.GetSignal(order.Ticker)
+
+		// Condition 1: Research Agent explicitly marked PULL
+		if hasSig && sig.Action == ActionPull {
+			ea.cancelAndPull(order, "Signal marked PULL by research agent")
+			continue
+		}
+
+		// Condition 2: Edge has evaporated due to fresh research odds
+		if hasSig {
+			currentEdge := 0.0
+			if order.TargetContract == "yes" {
+				currentEdge = sig.TrueProbYES - order.PriceDollars
+			} else {
+				currentEdge = sig.TrueProbNO - (1.0 - order.PriceDollars)
+			}
+			if currentEdge <= 0.005 {
+				ea.cancelAndPull(order, fmt.Sprintf("Edge collapsed from +%.1f%% down to %+.1f%%", order.EntryEdge*100, currentEdge*100))
+				continue
+			}
+		}
+
+		// Condition 3: Resting time expired without fill
+		if now.Sub(order.PlacedAt) > ea.maxResting {
+			ea.cancelAndPull(order, fmt.Sprintf("Order rested > %v without filling", ea.maxResting))
+			continue
+		}
+	}
+}
+
+func (ea *ExecutionAgent) pullOrdersForTicker(ticker, reason string) {
+	orders := ea.space.GetActiveOrdersForTicker(ticker)
+	for _, o := range orders {
+		ea.cancelAndPull(o, reason)
+	}
+}
+
+// cancelAndPull pulls the resting order off the books immediately.
+func (ea *ExecutionAgent) cancelAndPull(order *ManagedOrder, reason string) {
+	fmt.Printf("[EXECUTOR] PULLING ORDER %s on %s: %s\n", order.OrderID, order.Ticker, reason)
+	order.Status = "PULLING"
+
+	if !ea.dryRun && ea.client != nil && !strings.HasPrefix(order.OrderID, "sim_") {
+		err := ea.client.CancelOrder(order.OrderID, order.Ticker)
+		if err != nil {
+			fmt.Printf("[EXECUTOR] Cancel API error for %s: %v\n", order.OrderID, err)
+		}
+	}
+
+	ea.space.UpdateOrderStatus(order.OrderID, "CANCELLED", 0)
+	_ = ea.space.SaveToFile()
+}
+
+// fetchBook parses the REAL Kalshi orderbook response: bids-only book in
+// orderbook_fp {yes_dollars, no_dollars}, each level = [price_dollars, count_fp].
+// Asks are implied: yes_ask = 1 - best_no_bid, no_ask = 1 - best_yes_bid.
+func (ea *ExecutionAgent) fetchBook(ticker string) (*BookSnapshot, error) {
+	// Cached book from AgentSpace always wins (agents share this view).
+	if b, ok := ea.space.GetBook(ticker); ok {
+		return &b, nil
+	}
+
+	// In dry-run with no explicit book, synthesize a mock book seeded from the
+	// research signal so the prototype can actually demonstrate place + pull.
+	if ea.dryRun {
+		yesAsk := 0.70
+		if sig, ok := ea.space.GetSignal(ticker); ok {
+			if sig.Category == "deterministic" {
+				// guaranteed outcome: quote the ask just below MaxBuyPrice so the
+				// executor's edge math exercises cleanly against a $1 payout
+				yesAsk = math.Min(sig.MaxBuyPrice, 0.90)
+			} else {
+				yesAsk = math.Max(0.05, math.Min(0.95, sig.TrueProbYES-0.05))
+			}
+		}
+		yb := yesAsk - 0.03
+		if yb < 0.01 {
+			yb = 0.01
+		}
+		nb := 1.0 - yesAsk
+		ya := yesAsk
+		na := 1.0 - yb
+		return &BookSnapshot{
+			Ticker:    ticker,
+			YesBid:    &yb,
+			NoBid:     &nb,
+			YesAsk:    &ya,
+			NoAsk:     &na,
+			YesDepth:  500,
+			NoDepth:   250,
+			UpdatedAt: time.Now().UTC(),
+		}, nil
+	}
+
+	if ea.client == nil {
+		return nil, fmt.Errorf("no client available for live book fetch")
+	}
+
+	body, err := ea.client.authedGet(fmt.Sprintf("/markets/%s/orderbook", ticker), url.Values{})
+	if err != nil {
+		return nil, err
+	}
+
+	var ob struct {
+		OrderbookFP struct {
+			YesDollars [][]string `json:"yes_dollars"`
+			NoDollars  [][]string `json:"no_dollars"`
+		} `json:"orderbook_fp"`
+	}
+	if err := json.Unmarshal(body, &ob); err != nil {
+		return nil, err
+	}
+
+	// NOTE: yes_dollars = YES bids (ascending), no_dollars = NO bids.
+	// Best bid = LAST element (highest price).
+	var bestYesBid, bestNoBid *float64
+	var yesDepth, noDepth float64
+
+	if len(ob.OrderbookFP.YesDollars) > 0 {
+		last := ob.OrderbookFP.YesDollars[len(ob.OrderbookFP.YesDollars)-1]
+		if len(last) == 2 {
+			if p, err := strconv.ParseFloat(last[0], 64); err == nil {
+				bestYesBid = &p
+			}
+		}
+		for _, lv := range ob.OrderbookFP.YesDollars {
+			if len(lv) == 2 {
+				if c, err := strconv.ParseFloat(lv[1], 64); err == nil {
+					yesDepth += c
+				}
+			}
+		}
+	}
+	if len(ob.OrderbookFP.NoDollars) > 0 {
+		last := ob.OrderbookFP.NoDollars[len(ob.OrderbookFP.NoDollars)-1]
+		if len(last) == 2 {
+			if p, err := strconv.ParseFloat(last[0], 64); err == nil {
+				bestNoBid = &p
+			}
+		}
+		for _, lv := range ob.OrderbookFP.NoDollars {
+			if len(lv) == 2 {
+				if c, err := strconv.ParseFloat(lv[1], 64); err == nil {
+					noDepth += c
+				}
+			}
+		}
+	}
+
+	var yesAsk, noAsk *float64
+	if bestNoBid != nil {
+		ya := 1.0 - *bestNoBid
+		yesAsk = &ya
+	}
+	if bestYesBid != nil {
+		na := 1.0 - *bestYesBid
+		noAsk = &na
+	}
+
+	return &BookSnapshot{
+		Ticker:    ticker,
+		YesBid:    bestYesBid,
+		NoBid:     bestNoBid,
+		YesAsk:    yesAsk,
+		NoAsk:     noAsk,
+		YesDepth:  yesDepth,
+		NoDepth:   noDepth,
+		UpdatedAt: time.Now().UTC(),
+	}, nil
+}

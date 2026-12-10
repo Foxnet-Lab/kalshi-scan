@@ -1,0 +1,847 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- config ----------
+
+type Config struct {
+	BaseURL    string
+	APIKeyID   string
+	KeyPath    string
+	BatchSize  int
+	Workers    int
+	TokenCost  float64
+	BucketCap  float64
+	RefillRate float64
+	MinSize    float64
+	TopN       int
+}
+
+// ---------- signing ----------
+
+// signRequest builds KALSHI headers for a GET request. Ed25519.
+func signRequest(priv PrivKey, ts, method, path string) string {
+	msg := []byte(ts + method + path)
+	sig := priv.Sign(msg)
+	return b64(sig)
+}
+
+// ---------- client ----------
+
+type Client struct {
+	cfg  Config
+	hc   *http.Client
+	tb   *TokenBucket
+	priv PrivKey
+}
+
+func NewClient(cfg Config) (*Client, error) {
+	priv, err := LoadKey(cfg.KeyPath)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		cfg:  cfg,
+		hc:   &http.Client{Timeout: 30 * time.Second},
+		tb:   NewTokenBucket(cfg.BucketCap, cfg.RefillRate),
+		priv: priv,
+	}, nil
+}
+
+// authedGet performs a rate-limited, signed GET.
+func (c *Client) authedGet(path string, params url.Values) ([]byte, error) {
+	if !c.tb.Take(c.cfg.TokenCost, 30*time.Second) {
+		return nil, fmt.Errorf("rate limit: timed out waiting for tokens")
+	}
+
+	full := c.cfg.BaseURL + path
+	if len(params) > 0 {
+		full += "?" + params.Encode()
+	}
+	u, err := url.Parse(full)
+	if err != nil {
+		return nil, err
+	}
+
+	ts := fmt.Sprintf("%d", time.Now().UnixMilli())
+	sig := signRequest(c.priv, ts, "GET", u.Path)
+
+	req, err := http.NewRequest("GET", full, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("KALSHI-ACCESS-KEY", c.cfg.APIKeyID)
+	req.Header.Set("KALSHI-ACCESS-SIGNATURE", sig)
+	req.Header.Set("KALSHI-ACCESS-TIMESTAMP", ts)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, truncate(string(body), 200))
+	}
+	return body, nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// ---------- market list ----------
+
+type Market struct {
+	Ticker string `json:"ticker"`
+}
+
+type MarketsResp struct {
+	Cursor  string   `json:"cursor"`
+	Markets []Market `json:"markets"`
+}
+
+// gatherTickers walks the cursor chain. Cache to disk for fast re-scans.
+func (c *Client) gatherTickers(cachePath string, refresh bool) ([]string, error) {
+	if !refresh {
+		if data, err := os.ReadFile(cachePath); err == nil {
+			var t []string
+			if json.Unmarshal(data, &t) == nil && len(t) > 0 {
+				fmt.Printf("loaded %d tickers from cache %s\n", len(t), cachePath)
+				return t, nil
+			}
+		}
+	}
+
+	var tickers []string
+	seen := map[string]bool{}
+	cursor := ""
+	for {
+		params := url.Values{}
+		params.Set("limit", "200")
+		params.Set("status", "open")
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		body, err := c.authedGet("/markets", params)
+		if err != nil {
+			return nil, err
+		}
+		var mr MarketsResp
+		if err := json.Unmarshal(body, &mr); err != nil {
+			return nil, err
+		}
+		for _, m := range mr.Markets {
+			if !seen[m.Ticker] {
+				seen[m.Ticker] = true
+				tickers = append(tickers, m.Ticker)
+			}
+		}
+		if mr.Cursor == "" {
+			break
+		}
+		cursor = mr.Cursor
+	}
+	json.Marshal(tickers)
+	os.WriteFile(cachePath, mustJSON(tickers), 0644)
+	return tickers, nil
+}
+
+// ---------- orderbook batch ----------
+
+type BookLevel struct{ Price, Size string }
+
+type Orderbook struct {
+	Ticker    string `json:"ticker"`
+	Orderbook struct {
+		YesDollars [][]string `json:"yes_dollars"`
+		NoDollars  [][]string `json:"no_dollars"`
+	} `json:"orderbook_fp"`
+}
+
+type OrderbooksResp struct {
+	Orderbooks []Orderbook `json:"orderbooks"`
+}
+
+type BookInfo struct {
+	Ticker  string   `json:"ticker"`
+	YesBid  *float64 `json:"yes_bid"`
+	NoBid   *float64 `json:"no_bid"`
+	YesSize float64  `json:"yes_size"`
+	NoSize  float64  `json:"no_size"`
+	Levels  [2]int   `json:"levels"`
+	Sum     *float64 `json:"sum"`
+}
+
+func parseLevels(levels [][]string) (best *float64, size float64, n int) {
+	for _, lv := range levels {
+		if len(lv) < 2 {
+			continue
+		}
+		var p float64
+		if _, err := fmt.Sscanf(lv[0], "%f", &p); err != nil {
+			continue
+		}
+		var s float64
+		fmt.Sscanf(lv[1], "%f", &s)
+		if best == nil || p > *best {
+			b := p
+			best = &b
+		}
+		size += s
+		n++
+	}
+	return
+}
+
+// fetchBatch pulls up to 100 orderbooks in one call.
+func (c *Client) fetchBatch(tickers []string) ([]BookInfo, error) {
+	params := url.Values{}
+	for _, t := range tickers {
+		params.Add("tickers", t)
+	}
+	body, err := c.authedGet("/markets/orderbooks", params)
+	if err != nil {
+		return nil, err
+	}
+	var or OrderbooksResp
+	if err := json.Unmarshal(body, &or); err != nil {
+		return nil, err
+	}
+	out := make([]BookInfo, 0, len(or.Orderbooks))
+	for _, ob := range or.Orderbooks {
+		yb, ysz, yn := parseLevels(ob.Orderbook.YesDollars)
+		nb, nsz, nn := parseLevels(ob.Orderbook.NoDollars)
+		bi := BookInfo{Ticker: ob.Ticker, YesBid: yb, NoBid: nb, YesSize: ysz, NoSize: nsz, Levels: [2]int{yn, nn}}
+		if yb != nil && nb != nil {
+			s := *yb + *nb
+			bi.Sum = &s
+		}
+		out = append(out, bi)
+	}
+	return out, nil
+}
+
+// ---------- token bucket ----------
+
+type TokenBucket struct {
+	mu     sync.Mutex
+	cap    float64
+	refill float64
+	tokens float64
+	last   time.Time
+}
+
+func NewTokenBucket(cap, refill float64) *TokenBucket {
+	return &TokenBucket{cap: cap, refill: refill, tokens: cap, last: time.Now()}
+}
+
+func (tb *TokenBucket) Take(cost float64, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		tb.mu.Lock()
+		now := time.Now()
+		x := tb.tokens + now.Sub(tb.last).Seconds()*tb.refill
+		if x > tb.cap {
+			x = tb.cap
+		}
+		tb.tokens = x
+		tb.last = now
+		if tb.tokens >= cost {
+			tb.tokens -= cost
+			tb.mu.Unlock()
+			return true
+		}
+		wait := (cost - tb.tokens) / tb.refill
+		tb.mu.Unlock()
+		sleep := time.Duration(wait * float64(time.Second))
+		if sleep > 50*time.Millisecond {
+			sleep = 50 * time.Millisecond
+		}
+		time.Sleep(sleep)
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+}
+
+// ---------- main ----------
+
+func main() {
+	flag.Usage = func() { printQuickHelp(os.Stdout) }
+
+	helpShort := flag.Bool("h", false, "show quick help")
+	helpLong := flag.Bool("help", false, "show quick help (alias of -h)")
+	helpAll := flag.Bool("help-all", false, "show full manual")
+
+	// WS mode: kalshi-scan --ws --tickers ... --duration 30s
+	wsMode := flag.Bool("ws", false, "WebSocket real-time mode")
+	schemaMode := flag.Bool("schema", false, "probability schema mode: scan, classify, narrow")
+	wsDuration := flag.Duration("duration", 30*time.Second, "WS run duration")
+	wsChannels := flag.String("channels", "orderbook_delta", "WS channels (comma-separated)")
+	wsInterval := flag.Int("interval", 100, "WS conflation interval ms (0=realtime)")
+	wsMinSum := flag.Float64("min-sum", 0.999, "flag books with yes_bid+no_bid >= this")
+	tickersFlag := flag.String("tickers", "", "comma-separated market tickers for WS mode")
+	statsEvery := flag.Duration("stats-every", 5*time.Second, "WS status print interval")
+	dualAgentMode := flag.Bool("dual-agent", false, "run dual-agent live research + execution engine")
+	agentDryRun := flag.Bool("dry-run", true, "dry-run mode for execution agent (simulate orders)")
+	agentDuration := flag.Duration("agent-duration", 15*time.Second, "runtime duration for dual-agent prototype")
+	agentSpaceFile := flag.String("space-file", "/tmp/opencode/agent_space.json", "file path for common agent space state")
+	schemaTargets := flag.String("targets-from-schema", "", "use GUARANTEED/TIGHT markets from schema JSON as targets")
+	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
+	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")
+	vectorInfer := flag.Bool("vector-infer", false, "run kNN vector inference agent over agent space")
+	vectorStore := flag.String("vector-store", "/tmp/opencode/vectors.json", "vector database persistence path")
+	vectorK := flag.Int("vector-k", 50, "number of kNN neighbors")
+	vectorMinEdge := flag.Float64("vector-min-edge", 0.04, "minimum edge for vector-derived signals")
+	vectorIndex := flag.String("vector-index", "hnsw", "vector index: hnsw (in-process HNSW) or exact (brute force)")
+	vectorCapacity := flag.Int("vector-capacity", 200000, "HNSW max elements")
+	vectorEFSearch := flag.Int("vector-ef-search", 256, "HNSW efSearch (higher = better recall, more latency)")
+	minLiq := flag.Float64("min-liq", 10, "schema: min liquidity score 0-100")
+	minDepth := flag.Int("min-depth", 100, "schema: min combined contract depth")
+	actionableOnly := flag.Bool("actionable", true, "schema: only GUARANTEED/ARB classes")
+	maxPerSeries := flag.Int("max-per-series", 5, "schema: cap results per series ladder")
+	schemaOut := flag.String("schema-out", "/tmp/opencode/schema.json", "schema mode output file")
+	refreshFlag := flag.Bool("refresh", false, "ignore ticker cache")
+	baseURL := flag.String("base", "https://external-api.demo.kalshi.co/trade-api/v2", "API base URL")
+	keyID := flag.String("key", "7ee6b180-0be6-4e9b-bf18-0a5604f0e8d4", "Kalshi API key ID")
+	keyPath := flag.String("keyfile", "/home/user/.ssh/id_ed25519", "path to private key")
+	cores := flag.Int("cores", 0, "workers (default = NumCPU)")
+	batch := flag.Int("batch", 100, "tickers per batch call")
+	minSize := flag.Float64("min-size", 5, "minimum combined book size to list")
+	topN := flag.Int("top", 30, "top N liquid markets")
+	jsonOut := flag.String("out", "/tmp/opencode/scan-go.json", "output file")
+	flag.Parse()
+
+	if handleHelpFlags(*helpShort, *helpLong, *helpAll) {
+		return
+	}
+
+	// Vector inference implies the dual-agent runtime.
+	if *vectorInfer {
+		*dualAgentMode = true
+	}
+
+	// Dual-agent prototype mode: research agent + execution agent over a shared AgentSpace.
+	if *dualAgentMode {
+		runDualAgentMode(dualAgentOpts{
+			baseURL:        *baseURL,
+			keyID:          *keyID,
+			keyPath:        *keyPath,
+			dryRun:         *agentDryRun,
+			duration:       *agentDuration,
+			spaceFile:      *agentSpaceFile,
+			targetFile:     *tickersFlag,
+			schemaTargets:  *schemaTargets,
+			maxOrderSize:   *maxOrderSize,
+			minEdge:        *execMinEdge,
+			vectorInfer:    *vectorInfer,
+			vectorStore:    *vectorStore,
+			vectorK:        *vectorK,
+			vectorMinEdge:  *vectorMinEdge,
+			vectorIndex:    *vectorIndex,
+			vectorCapacity: *vectorCapacity,
+			vectorEFSearch: *vectorEFSearch,
+		})
+		return
+	}
+
+	if *wsMode {
+		tickers := splitCSV(*tickersFlag)
+		if len(tickers) == 0 {
+			// Default to the deepest books from the last full scan
+			data, err := os.ReadFile("/tmp/opencode/scan-go-full.json")
+			if err == nil {
+				var snap struct {
+					Data []BookInfo `json:"data"`
+				}
+				if json.Unmarshal(data, &snap) == nil {
+					sort.Slice(snap.Data, func(i, j int) bool {
+						return snap.Data[i].YesSize+snap.Data[i].NoSize > snap.Data[j].YesSize+snap.Data[j].NoSize
+					})
+					for i, b := range snap.Data {
+						if i >= 50 {
+							break
+						}
+						tickers = append(tickers, b.Ticker)
+					}
+				}
+			}
+		}
+		if len(tickers) == 0 {
+			fmt.Fprintln(os.Stderr, "no tickers: pass --tickers or run a scan first")
+			os.Exit(1)
+		}
+		cfg := WsConfig{
+			WSURL:      "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2",
+			APIKeyID:   *keyID,
+			KeyPath:    *keyPath,
+			Tickers:    tickers,
+			Channels:   splitCSV(*wsChannels),
+			Interval:   *wsInterval,
+			StatsEvery: *statsEvery,
+			MinSum:     *wsMinSum,
+		}
+		client, err := NewWSClient(cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ws client:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("WS mode: %d markets, channels=%v, %s\n", len(tickers), cfg.Channels, *wsDuration)
+		if err := client.Run(*wsDuration); err != nil {
+			fmt.Fprintln(os.Stderr, "ws:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Schema mode: scan + classify + narrow
+	if *schemaMode {
+		workers := *cores
+		if workers <= 0 {
+			workers = runtime.NumCPU()
+		}
+		scfg := Config{
+			BaseURL:    *baseURL,
+			APIKeyID:   *keyID,
+			KeyPath:    *keyPath,
+			BatchSize:  *batch,
+			Workers:    workers,
+			TokenCost:  10,
+			BucketCap:  600,
+			RefillRate: 200,
+		}
+		sclient, err := NewClient(scfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "client:", err)
+			os.Exit(1)
+		}
+		runSchemaMode(sclient, schemaOpts{
+			workers:        workers,
+			refresh:        *refreshFlag,
+			minLiq:         *minLiq,
+			minDepth:       *minDepth,
+			actionableOnly: *actionableOnly,
+			maxPerSeries:   *maxPerSeries,
+			out:            *schemaOut,
+		})
+		return
+	}
+
+	if *cores <= 0 {
+		*cores = runtime.NumCPU()
+	}
+
+	cfg := Config{
+		BaseURL:    *baseURL,
+		APIKeyID:   *keyID,
+		KeyPath:    *keyPath,
+		BatchSize:  *batch,
+		Workers:    *cores,
+		TokenCost:  10,
+		BucketCap:  600,
+		RefillRate: 200,
+		MinSize:    *minSize,
+		TopN:       *topN,
+	}
+
+	client, err := NewClient(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "client:", err)
+		os.Exit(1)
+	}
+
+	t0 := time.Now()
+	tickers, err := client.gatherTickers("/tmp/opencode/tickers.json", *refreshFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gather:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("tickers: %d (in %s)\n", len(tickers), time.Since(t0).Round(time.Millisecond))
+
+	// build batches
+	var batches [][]string
+	for i := 0; i < len(tickers); i += cfg.BatchSize {
+		end := i + cfg.BatchSize
+		if end > len(tickers) {
+			end = len(tickers)
+		}
+		batches = append(batches, tickers[i:end])
+	}
+	fmt.Printf("batches: %d, workers: %d\n", len(batches), cfg.Workers)
+
+	// worker pool
+	var mu sync.Mutex
+	results := map[string]BookInfo{}
+	var wg sync.WaitGroup
+	ch := make(chan []string)
+	errCh := make(chan error, 1024)
+
+	for w := 0; w < cfg.Workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for b := range ch {
+				books, err := client.fetchBatch(b)
+				if err != nil {
+					errCh <- fmt.Errorf("batch head %s: %w", b[0], err)
+					continue
+				}
+				mu.Lock()
+				for _, bi := range books {
+					results[bi.Ticker] = bi
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+
+	ts := time.Now()
+	for _, b := range batches {
+		ch <- b
+	}
+	close(ch)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		fmt.Fprintln(os.Stderr, "warn:", e)
+	}
+	dt := time.Since(ts)
+	fmt.Printf("swept %d markets in %s (%.0f markets/s)\n", len(tickers), dt.Round(time.Millisecond), float64(len(tickers))/dt.Seconds())
+
+	// rank
+	ranked := make([]BookInfo, 0, len(results))
+	for _, bi := range results {
+		if bi.YesBid != nil || bi.NoBid != nil {
+			ranked = append(ranked, bi)
+		}
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		return ranked[i].YesSize+ranked[i].NoSize > ranked[j].YesSize+ranked[j].NoSize
+	})
+
+	fmt.Println("\n=== TOP LIQUIDITY ===")
+	shown := 0
+	for _, b := range ranked {
+		if b.YesSize+b.NoSize >= cfg.MinSize {
+			fmt.Printf("  %-58s yes_bid=%.3f no_bid=%.3f sz=%.0f/%.0f\n",
+				b.Ticker, fp(b.YesBid), fp(b.NoBid), b.YesSize, b.NoSize)
+			shown++
+			if shown >= cfg.TopN {
+				break
+			}
+		}
+	}
+
+	fmt.Println("\n=== ARB CANDIDATES (sum >= 0.97) ===")
+	for _, b := range ranked {
+		if b.Sum != nil && *b.Sum >= 0.97 {
+			fmt.Printf("  %-58s sum=%.3f yes_bid=%.3f no_bid=%.3f\n", b.Ticker, *b.Sum, fp(b.YesBid), fp(b.NoBid))
+		}
+	}
+
+	out := map[string]any{
+		"scanned": len(tickers),
+		"books":   len(ranked),
+		"seconds": dt.Seconds(),
+		"data":    ranked,
+	}
+	os.WriteFile(*jsonOut, mustJSON(out), 0644)
+	fmt.Printf("\nSaved %s (%d books)\n", *jsonOut, len(ranked))
+}
+
+func fp(p *float64) float64 {
+	if p == nil {
+		return -1
+	}
+	return *p
+}
+
+// sweepBooks runs the batch orderbook sweep across workers; returns ticker->BookInfo.
+func sweepBooks(client *Client, tickers []string, workers int) map[string]BookInfo {
+	var batches [][]string
+	batch := 100
+	for i := 0; i < len(tickers); i += batch {
+		end := i + batch
+		if end > len(tickers) {
+			end = len(tickers)
+		}
+		batches = append(batches, tickers[i:end])
+	}
+	fmt.Printf("sweeping %d markets in %d batches, %d workers...\n", len(tickers), len(batches), workers)
+
+	var mu sync.Mutex
+	results := map[string]BookInfo{}
+	var wg sync.WaitGroup
+	ch := make(chan []string)
+	errCh := make(chan error, 1024)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for b := range ch {
+				books, err := client.fetchBatch(b)
+				if err != nil {
+					errCh <- fmt.Errorf("batch head %s: %w", b[0], err)
+					continue
+				}
+				mu.Lock()
+				for _, bi := range books {
+					results[bi.Ticker] = bi
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	ts := time.Now()
+	for _, b := range batches {
+		ch <- b
+	}
+	close(ch)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		fmt.Fprintln(os.Stderr, "warn:", e)
+	}
+	fmt.Printf("sweep done in %s (%.0f mkts/s)\n", time.Since(ts).Round(time.Millisecond), float64(len(tickers))/time.Since(ts).Seconds())
+	return results
+}
+
+// fetchRulesForSeries pulls rules_primary for series represented in the books
+// (one rules fetch per representative ticker, batched via /markets/{t}).
+func fetchRulesForSeries(client *Client, books map[string]BookInfo) map[string]string {
+	// one representative ticker per series
+	reps := map[string]string{}
+	for t := range books {
+		s := seriesOf(t)
+		if _, ok := reps[s]; !ok {
+			reps[s] = t
+		}
+	}
+	fmt.Printf("fetching rules for %d series...\n", len(reps))
+	out := map[string]string{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	ch := make(chan string)
+
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for series := range ch {
+				t := reps[series]
+				body, err := client.authedGet("/markets/"+t, nil)
+				if err != nil {
+					continue
+				}
+				var mr struct {
+					Market struct {
+						RulesPrimary string `json:"rules_primary"`
+					} `json:"market"`
+				}
+				if json.Unmarshal(body, &mr) == nil {
+					mu.Lock()
+					out[series] = mr.Market.RulesPrimary
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for s := range reps {
+		ch <- s
+	}
+	close(ch)
+	wg.Wait()
+	return out
+}
+
+func splitCSV(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// schemaOpts carries schema-mode configuration from main.
+type schemaOpts struct {
+	baseURL        string
+	keyID          string
+	keyPath        string
+	workers        int
+	refresh        bool
+	minLiq         float64
+	minDepth       int
+	actionableOnly bool
+	maxPerSeries   int
+	out            string
+}
+
+// runSchemaMode: full sweep -> classify every book -> narrow to ranked action list.
+func runSchemaMode(client *Client, o schemaOpts) {
+	t0 := time.Now()
+	tickers, err := client.gatherTickers("/tmp/opencode/tickers.json", o.refresh)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gather:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("gathered %d tickers in %s\n", len(tickers), time.Since(t0).Round(time.Millisecond))
+
+	// sweep books (reuse worker-pool code path)
+	books := sweepBooks(client, tickers, o.workers)
+	fmt.Printf("swept %d books in %s\n", len(books), time.Since(t0).Round(time.Second))
+
+	// fetch rules for series present in books (deterministic detection needs rules)
+	rulesByTicker := fetchRulesForSeries(client, books)
+	fmt.Printf("rules fetched for %d series\n", len(rulesByTicker))
+
+	// classify
+	all := make([]*ProbabilitySchema, 0, len(books))
+	for _, b := range books {
+		rules := rulesByTicker[seriesOf(b.Ticker)] // rules keyed by series
+		det, winner := parseDeterministic(rules)
+		all = append(all, classify(b, det, winner, rules))
+	}
+
+	// SECOND PASS: series whose members can carry per-market rules (KXQUICKSETTLE pairs
+	// share a series but have opposite rules). For any series with a GUARANTEED hit,
+	// re-fetch rules per market and reclassify its members.
+	seriesReclass := map[string]bool{}
+	for _, s := range all {
+		if s.SchemaClass == ClassGuaranteed.String() {
+			seriesReclass[s.Series] = true
+		}
+	}
+	if len(seriesReclass) > 0 {
+		fmt.Printf("per-market rule re-check for %d series...\n", len(seriesReclass))
+		members := map[string][]string{}
+		for _, s := range all {
+			if seriesReclass[s.Series] {
+				members[s.Series] = append(members[s.Series], s.Ticker)
+			}
+		}
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		ch := make(chan string)
+		marketRules := map[string]string{}
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for t := range ch {
+					body, err := client.authedGet("/markets/"+t, nil)
+					if err != nil {
+						continue
+					}
+					var mr struct {
+						Market struct {
+							RulesPrimary string `json:"rules_primary"`
+						} `json:"market"`
+					}
+					if json.Unmarshal(body, &mr) == nil {
+						mu.Lock()
+						marketRules[t] = mr.Market.RulesPrimary
+						mu.Unlock()
+					}
+				}
+			}()
+		}
+		for _, ms := range members {
+			for _, t := range ms {
+				ch <- t
+			}
+		}
+		close(ch)
+		wg.Wait()
+
+		for i, s := range all {
+			if r, ok := marketRules[s.Ticker]; ok {
+				det, winner := parseDeterministic(r)
+				all[i] = classify(BookInfo{
+					Ticker: s.Ticker, YesBid: s.YesBid, NoBid: s.NoBid,
+					YesSize: s.YesSize, NoSize: s.NoSize,
+				}, det, winner, r)
+			}
+		}
+	}
+
+	// counts by class
+	counts := map[string]int{}
+	for _, s := range all {
+		counts[s.SchemaClass]++
+	}
+	fmt.Println("\nclass distribution:")
+	for _, c := range []string{"GUARANTEED", "ARB_SELL", "ARB_BUY", "TIGHT", "NEUTRAL", "STALE", "DEAD"} {
+		fmt.Printf("  %-12s %d\n", c, counts[c])
+	}
+
+	// narrow
+	f := ProbFilter{
+		MinLiquidity:   o.minLiq,
+		MinDepth:       float64(o.minDepth),
+		OnlyActionable: o.actionableOnly,
+		MaxPerSeries:   o.maxPerSeries,
+	}
+	shortlist := Narrow(all, f)
+
+	fmt.Printf("\n=== NARROWED ACTION LIST (%d) ===\n", len(shortlist))
+	for i, s := range shortlist {
+		if i >= 40 {
+			fmt.Printf("  ... and %d more\n", len(shortlist)-40)
+			break
+		}
+		fmt.Printf("  [%-11s] %-52s liq=%5.1f depth=%9.0f", s.SchemaClass, s.Ticker, s.LiquidityScore, s.YesSize+s.NoSize)
+		if s.EdgePerCtr != nil {
+			fmt.Printf(" edge/ctr=$%.3f", *s.EdgePerCtr)
+		}
+		if s.Winner != "" {
+			fmt.Printf(" winner=%s", s.Winner)
+		}
+		fmt.Println()
+	}
+
+	// save full schema
+	out := map[string]any{
+		"generated": time.Now().UTC().Format(time.RFC3339),
+		"scanned":   len(tickers),
+		"books":     len(books),
+		"shortlist": shortlist,
+	}
+	os.WriteFile(o.out, mustJSON(out), 0644)
+	fmt.Printf("\nSaved %s\n", o.out)
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
+}

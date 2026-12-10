@@ -1,0 +1,14 @@
+# binary
+kalshi-scan
+kalshi-scanner
+scan-race
+
+# cgo build artifacts
+cgo/
+*.o
+*.so
+
+# runtime state & caches (never commit keys, tokens, or local paths)
+agent_space.json
+vectors.json
+*.local.json
