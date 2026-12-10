@@ -52,7 +52,7 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		space:   space,
 		store:   store,
 		events:  space.Subscribe(200),
-		maxTail: 6,
+		maxTail: 10,
 		start:   time.Now().UTC(),
 		done:    make(chan struct{}),
 		enabled: enabled,
@@ -193,8 +193,8 @@ func (t *TUI) render() {
 		S      EnrichedSignal
 	}
 	n := len(keys)
-	if n > 5 {
-		n = 5
+	if n > 8 {
+		n = 8
 	}
 	for i := 0; i < n; i++ {
 		topSigs = append(topSigs, struct {
