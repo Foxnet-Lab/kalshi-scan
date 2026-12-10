@@ -324,7 +324,7 @@ func main() {
 	schemaOut := flag.String("schema-out", "/tmp/opencode/schema.json", "schema mode output file")
 	refreshFlag := flag.Bool("refresh", false, "ignore ticker cache")
 	baseURL := flag.String("base", "https://external-api.demo.kalshi.co/trade-api/v2", "API base URL")
-	keyID := flag.String("key", "7ee6b180-0be6-4e9b-bf18-0a5604f0e8d4", "Kalshi API key ID")
+	keyID := flag.String("key", os.Getenv("KALSHI_API_KEY_ID"), "Kalshi API key ID (or set KALSHI_API_KEY_ID)")
 	keyPath := flag.String("keyfile", "/home/user/.ssh/id_ed25519", "path to private key")
 	cores := flag.Int("cores", 0, "workers (default = NumCPU)")
 	batch := flag.Int("batch", 100, "tickers per batch call")
