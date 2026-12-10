@@ -45,6 +45,9 @@ type TUI struct {
 	placed, pulled, filled int
 	renders                int
 	lastLines              int
+	cachedBrier            float64
+	cachedHeld             int
+	lastBrierUpdate        time.Time
 }
 
 func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
@@ -173,9 +176,14 @@ func (t *TUI) render() {
 		}
 	}
 
-	brier, held := 0.0, 0
+	brier, held := t.cachedBrier, t.cachedHeld
 	if t.store != nil {
-		brier, held = BrierScore(t.store)
+		// Brier is expensive (O(n²)); refresh it no more than once per minute.
+		if time.Since(t.lastBrierUpdate) >= time.Minute {
+			brier, held = BrierScore(t.store)
+			t.cachedBrier, t.cachedHeld = brier, held
+			t.lastBrierUpdate = time.Now()
+		}
 	}
 	storeCount := 0
 	if t.store != nil {

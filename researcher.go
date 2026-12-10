@@ -102,7 +102,8 @@ func (ra *ResearchAgent) ResearchAll() {
 		}
 
 		if err != nil {
-			fmt.Printf("[RESEARCHER] Warning on %s: %v\n", target.Ticker, err)
+			// Book-only targets without a key are intentionally read-only/no-client.
+			// Do not spam the terminal every research tick; this is normal in --dry-run.
 			continue
 		}
 		if sig == nil {

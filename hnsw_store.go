@@ -71,7 +71,14 @@ func (s *HnswVectorStore) Insert(rec VectorRecord) error {
 	defer s.mu.Unlock()
 
 	if len(s.records) >= s.maxElements {
-		s.rebuildLocked(s.maxElements * 2)
+		if s.maxElements >= 50000 {
+			// Do not grow forever. Drop the oldest 10% and rebuild from live history.
+			keep := s.records[len(s.records)-45000:]
+			s.records = append([]*VectorRecord(nil), keep...)
+			s.rebuildLocked(50000)
+		} else {
+			s.rebuildLocked(s.maxElements * 2)
+		}
 	}
 	cp := rec
 	cp.Vector = append(Vector(nil), rec.Vector...)

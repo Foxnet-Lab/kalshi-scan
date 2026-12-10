@@ -137,8 +137,9 @@ func (a *InferenceAgent) Step() {
 		}
 		a.lastPrice[sig.Ticker] = price
 
-		// Throttle snapshots: one per ticker per interval is enough.
-		if last, ok := a.lastSnap[sig.Ticker]; ok && now.Sub(last) < a.interval {
+		// Snapshot at most once per 15 seconds. This retains intraday history
+		// while preventing unbounded 29k+ vector growth and HNSW rebuild pressure.
+		if last, ok := a.lastSnap[sig.Ticker]; ok && now.Sub(last) < 15*time.Second {
 			continue
 		}
 		a.lastSnap[sig.Ticker] = now
@@ -179,8 +180,9 @@ func (a *InferenceAgent) Step() {
 		})
 	}
 
-	// Refit calibration periodically (walk-forward inside FitPlatt).
-	if a.steps%5 == 0 {
+	// Refit calibration slowly. FitPlatt is O(labeled²), so 2-second refits are
+	// wasteful and can consume a full CPU core. Every 60s is ample for markets.
+	if a.steps%30 == 0 {
 		a.platt = FitPlatt(a.store.All())
 	}
 
@@ -250,7 +252,7 @@ func (a *InferenceAgent) Step() {
 		// 		fmt.Printf("[VECTOR] %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n", sig.Ticker, calibrated, price, edge, neighbors)
 	}
 
-	if a.path != "" && a.steps%10 == 0 {
+	if a.path != "" && a.steps%150 == 0 {
 		_ = a.store.Save(a.path)
 	}
 }
@@ -318,6 +320,11 @@ func BrierScore(store VectorStore) (float64, int) {
 		if r.Outcome != nil || r.Proxy != nil {
 			labeled = append(labeled, r)
 		}
+	}
+	// Bound the cost of this diagnostic. 2,000 newest labels keeps the metric
+	// representative without recrawling the entire growing vector store.
+	if len(labeled) > 2000 {
+		labeled = labeled[len(labeled)-2000:]
 	}
 	if len(labeled) < 4 {
 		return 0, 0

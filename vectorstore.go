@@ -183,8 +183,19 @@ type Platt struct {
 }
 
 func FitPlatt(records []*VectorRecord) Platt {
-	var xs, ys []float64
+	// Work from at most the newest 2,000 labeled records. FitPlatt is intrinsically
+	// pairwise, and older records add no useful live value beyond bounded history.
+	labeled := make([]*VectorRecord, 0, len(records))
 	for _, r := range records {
+		if r.Outcome != nil || r.Proxy != nil {
+			labeled = append(labeled, r)
+		}
+	}
+	if len(labeled) > 2000 {
+		labeled = labeled[len(labeled)-2000:]
+	}
+	var xs, ys []float64
+	for _, r := range labeled {
 		label := 0.0
 		if r.Outcome != nil {
 			label = *r.Outcome
@@ -195,7 +206,7 @@ func FitPlatt(records []*VectorRecord) Platt {
 		}
 		// Nearest-neighbour estimate from earlier labeled records only (walk-forward).
 		var num, den float64
-		for _, o := range records {
+		for _, o := range labeled {
 			if o == r || o.Outcome == nil && o.Proxy == nil || !o.Created.Before(r.Created) {
 				continue
 			}
