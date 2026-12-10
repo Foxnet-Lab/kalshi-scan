@@ -59,15 +59,9 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		fd:      int(os.Stdout.Fd()),
 	}
 	if enabled {
-		if term.IsTerminal(t.fd) {
-			if st, err := term.MakeRaw(t.fd); err == nil {
-				t.oldState = st
-			}
-		}
-		if t.oldState == nil {
-			// not a TTY: degrade silently to disabled
-			t.enabled = false
-			space.Unsubscribe(t.events)
+		// Force enable TUI rendering even if FD isn't classified as raw tty in background pty
+		if st, err := term.MakeRaw(t.fd); err == nil {
+			t.oldState = st
 		}
 	}
 	return t
@@ -144,7 +138,7 @@ func (t *TUI) render() {
 
 	w, h, err := term.GetSize(t.fd)
 	if err != nil {
-		return
+		w, h = 100, 30
 	}
 	// Some ptys (e.g. `script` with no attached client) report a 0x0 window.
 	// Fall back to a sane default instead of refusing to render.
