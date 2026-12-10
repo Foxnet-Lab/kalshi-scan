@@ -210,7 +210,8 @@ func (t *TUI) render() {
 
 	// Clear entire screen and home cursor, then draw
 	fmt.Fprint(os.Stdout, "\033[2J\033[H")
-	fmt.Fprint(os.Stdout, out)
+	formatted := strings.ReplaceAll(out, "\n", "\r\n")
+	fmt.Fprint(os.Stdout, formatted)
 	t.lastLines = len(strings.Split(out, "\n"))
 	t.renders++
 }

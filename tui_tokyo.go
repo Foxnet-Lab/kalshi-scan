@@ -97,5 +97,5 @@ func renderTokyoDashboard(uptime string, sigsCount, booksCount int, placed, pull
 	}
 
 	content := strings.Join(rows, "\r\n")
-	return "\r\n" + tokyoBox.Render(content) + "\r\n"
+	return tokyoBox.Render(content)
 }
