@@ -134,7 +134,7 @@ func targetsFromSchema(schemaPath string) ([]TargetMarket, error) {
 
 // runDualAgentMode wires the Research Agent and Execution Agent together through AgentSpace.
 func runDualAgentMode(o dualAgentOpts) {
-	fmt.Println("=== DUAL-AGENT PROTOTYPE: research <-> agent space <-> execution ===")
+	// fmt.Println(...)
 
 	space := NewAgentSpace(o.spaceFile)
 
@@ -161,7 +161,7 @@ func runDualAgentMode(o dualAgentOpts) {
 		fmt.Fprintln(os.Stderr, "load targets:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d research targets\n", len(targets))
+	// fmt.Printf(...)
 
 	executor := NewExecutionAgent(space, client, o.dryRun)
 	if o.maxOrderSize > 0 {
@@ -182,7 +182,7 @@ func runDualAgentMode(o dualAgentOpts) {
 			researcher.AddTarget(t)
 		}
 	}
-	fmt.Printf("Research sources: %d legacy evaluators, %d verified live feeds\n", len(targets)-feedCount, feedCount)
+	// fmt.Printf(...)
 
 	ctx, cancel := context.WithTimeout(context.Background(), o.duration)
 	defer cancel()
@@ -204,7 +204,7 @@ func runDualAgentMode(o dualAgentOpts) {
 		if tui.enabled {
 			go tui.Pump()
 			go tui.RenderLoop(500 * time.Millisecond)
-			fmt.Println("TUI: live dashboard active (disable with --tui=false)")
+			// fmt.Println(...)
 		}
 	}
 
@@ -238,7 +238,7 @@ func runDualAgentMode(o dualAgentOpts) {
 			Interval:            2 * time.Second,
 			StorePath:           o.vectorStore,
 		})
-		fmt.Printf("Vector inference ON (index=%s, efSearch=%d, k=%d, minLabeled=10, store=%s, vectors=%d)\n", indexKind, o.vectorEFSearch, o.vectorK, o.vectorStore, store.Count())
+		// fmt.Printf(...)
 		go inference.Run(ctx)
 		defer func() {
 			brier, n := BrierScore(store)
@@ -251,7 +251,7 @@ func runDualAgentMode(o dualAgentOpts) {
 		}()
 	}
 
-	fmt.Printf("Agents live for %v. Watch the common agent space at %s\n", o.duration, o.spaceFile)
+	// fmt.Printf(...)
 
 	<-ctx.Done()
 	cancel()
