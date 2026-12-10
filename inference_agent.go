@@ -20,12 +20,12 @@ type InferenceAgent struct {
 	// minLabeledNeighbors: tradeable signals require this many analogues with
 	// real labels (settled outcomes or verified proxies). Unlabeled stubs don't count.
 	minLabeledNeighbors int
-	interval     time.Duration
-	path         string
-	lastPrice    map[string]float64
-	lastSnap     map[string]time.Time
-	platt        Platt
-	steps        int
+	interval            time.Duration
+	path                string
+	lastPrice           map[string]float64
+	lastSnap            map[string]time.Time
+	platt               Platt
+	steps               int
 }
 
 type InferenceOpts struct {
@@ -68,8 +68,8 @@ func NewInferenceAgent(space *AgentSpace, store VectorStore, o InferenceOpts) *I
 		interval:            o.Interval,
 		path:                o.StorePath,
 		lastPrice:           make(map[string]float64),
-		lastSnap:     make(map[string]time.Time),
-		platt:        Platt{A: 1, B: 0},
+		lastSnap:            make(map[string]time.Time),
+		platt:               Platt{A: 1, B: 0},
 	}
 	if o.StorePath != "" {
 		_ = store.Load(o.StorePath)

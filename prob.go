@@ -63,6 +63,7 @@ type ProbabilitySchema struct {
 	Confidence     float64  `json:"confidence"`        // 0-1
 	Series         string   `json:"series"`
 	RuleExcerpt    string   `json:"rule_excerpt,omitempty"`
+	CloseTime      string   `json:"close_time,omitempty"` // real exchange close time when available
 }
 
 // ---------- deterministic rule parser ----------

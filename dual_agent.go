@@ -103,10 +103,16 @@ func targetsFromSchema(schemaPath string) ([]TargetMarket, error) {
 	var targets []TargetMarket
 	now := time.Now().UTC()
 	for _, s := range schema.Shortlist {
+		closeTime := now.Add(2 * time.Hour) // fallback only when schema has no real close time
+		if s.CloseTime != "" {
+			if parsed, err := time.Parse(time.RFC3339, s.CloseTime); err == nil {
+				closeTime = parsed.UTC()
+			}
+		}
 		tm := TargetMarket{
 			Ticker:    s.Ticker,
 			Series:    s.Series,
-			CloseTime: now.Add(2 * time.Hour), // default horizon; executor pulls on expiry anyway
+			CloseTime: closeTime,
 		}
 		switch s.SchemaClass {
 		case "GUARANTEED":
