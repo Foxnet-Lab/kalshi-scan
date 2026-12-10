@@ -156,13 +156,13 @@ func (t *TUI) render() {
 
 	b.WriteString("\r\n")
 	b.WriteString(t.rule(w, "LIVE DASHBOARD"))
-	b.WriteString(t.kvRow(w, "uptime", time.Since(t.start).Round(time.Second).String()))
-	b.WriteString(t.kvRow(w, "signals / books", fmt.Sprintf("%d / %d",
+	b.WriteString(t.kvRow(w, "System Uptime", time.Since(t.start).Round(time.Second).String()))
+	b.WriteString(t.kvRow(w, "Active Signals / Books", fmt.Sprintf("%d / %d",
 		len(snap["signals"].(map[string]EnrichedSignal)), len(snap["books"].(map[string]BookSnapshot)))))
-	b.WriteString(t.kvRow(w, "orders placed/pulled/filled", fmt.Sprintf("%d / %d / %d", t.placed, t.pulled, t.filled)))
+	b.WriteString(t.kvRow(w, "Order Activity (Placed/Pulled/Filled)", fmt.Sprintf("%d / %d / %d", t.placed, t.pulled, t.filled)))
 	if t.store != nil {
 		brier, n := BrierScore(t.store)
-		b.WriteString(t.kvRow(w, "vector store (vectors / brier)", fmt.Sprintf("%d / %.4f (%d held)", t.store.Count(), brier, n)))
+		b.WriteString(t.kvRow(w, "Vector Database (Records / Brier)", fmt.Sprintf("%d / %.4f (%d held)", t.store.Count(), brier, n)))
 	}
 
 	// Orders summary
@@ -178,7 +178,7 @@ func (t *TUI) render() {
 			filled++
 		}
 	}
-	b.WriteString(t.kvRow(w, "resting / cancelled / filled", fmt.Sprintf("%d / %d / %d", resting, cancelled, filled)))
+	b.WriteString(t.kvRow(w, "Resting Orders (Rest/Cxl/Fill)", fmt.Sprintf("%d / %d / %d", resting, cancelled, filled)))
 
 	// Top signals by |prob-0.5| (most interesting first), compact
 	sig := snap["signals"].(map[string]EnrichedSignal)
