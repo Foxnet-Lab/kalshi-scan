@@ -18,7 +18,7 @@ var (
 			Bold(true).
 			Foreground(lipgloss.Color("86")).
 			Background(lipgloss.Color("235")).
-			Padding(0, 2).
+			Padding(0, 1).
 			Align(lipgloss.Center)
 
 	keyStyle = lipgloss.NewStyle().
