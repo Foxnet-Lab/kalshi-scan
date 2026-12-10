@@ -24,7 +24,7 @@ var (
 			Background(tokyoBg).
 			Foreground(tokyoFg).
 			Padding(1, 2).
-			Width(94)
+			Width(80)
 
 	tokyoHeader = lipgloss.NewStyle().
 			Bold(true).
