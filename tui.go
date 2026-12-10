@@ -208,8 +208,8 @@ func (t *TUI) render() {
 
 	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
-	// Redraw cleanly using ANSI home + clear
-	fmt.Fprint(os.Stdout, "\033[H")
+	// Clear entire screen and home cursor, then draw
+	fmt.Fprint(os.Stdout, "\033[2J\033[H")
 	fmt.Fprint(os.Stdout, out)
 	t.lastLines = len(strings.Split(out, "\n"))
 	t.renders++
