@@ -62,13 +62,11 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		fd:      int(os.Stdout.Fd()),
 	}
 	if enabled {
+		// tmux presents a real TTY; do not require MakeRaw to enable the dashboard.
+		// Raw mode is unnecessary for fixed-frame rendering and corrupts normal stdout.
 		if term.IsTerminal(t.fd) {
-			if st, err := term.MakeRaw(t.fd); err == nil {
-				t.oldState = st
-			}
-		}
-		if t.oldState == nil {
-			// not a TTY: degrade silently to disabled
+			t.enabled = true
+		} else {
 			t.enabled = false
 			space.Unsubscribe(t.events)
 		}
@@ -106,8 +104,8 @@ func (t *TUI) Pump() {
 
 // RenderLoop clears the screen and redraws the dashboard immediately, then every interval.
 func (t *TUI) RenderLoop(interval time.Duration) {
-	// Clear screen and move cursor home immediately on startup
-	fmt.Fprint(os.Stdout, "\033[2J\033[H")
+	// Enter a fixed alternate-screen frame immediately.
+	fmt.Fprint(os.Stdout, "\033[?25l\033[2J\033[H")
 	t.render()
 
 	tk := time.NewTicker(interval)
@@ -146,16 +144,11 @@ func (t *TUI) render() {
 	defer t.mu.Unlock()
 
 	w, h, err := term.GetSize(t.fd)
-	if err != nil {
-		return
-	}
-	// Some ptys (e.g. `script` with no attached client) report a 0x0 window.
-	// Fall back to a sane default instead of refusing to render.
-	if w <= 20 {
-		w = 100
+	if err != nil || w <= 20 {
+		w = 79
 	}
 	if h < 10 {
-		h = 24
+		h = 39
 	}
 
 	snap := t.space.Snapshot()
@@ -218,21 +211,11 @@ func (t *TUI) render() {
 
 	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
-	// Erase the previous block, then re-draw pinned at the bottom.
-	if t.lastLines > 0 {
-		// cursor up lastLines lines, then clear from cursor down
-		fmt.Fprintf(os.Stdout, "\x1b[%dA\x1b[J", t.lastLines)
-	}
-	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-	used := 0
-	for _, l := range lines {
-		used += countTerminalLines(l, w)
-	}
-	if pad := h - used - 1; pad > 0 {
-		fmt.Fprint(os.Stdout, strings.Repeat("\r\n", pad))
-	}
-	fmt.Fprint(os.Stdout, out)
-	t.lastLines = used
+	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode,
+	// no Lipgloss-dependent cursor arithmetic, no blank GetSize branch.
+	fmt.Fprint(os.Stdout, "\033[?25l\033[2J\033[H")
+	fmt.Fprint(os.Stdout, strings.ReplaceAll(out, "\n", "\r\n"))
+	t.lastLines = len(strings.Split(out, "\n"))
 	t.renders++
 }
 
@@ -271,11 +254,7 @@ func (t *TUI) fit(line string, w int) string {
 }
 
 func (t *TUI) finalize() {
-	if t.oldState != nil {
-		_ = term.Restore(t.fd, t.oldState)
-		t.oldState = nil
-	}
-	fmt.Fprint(os.Stdout, "\r\n")
+	fmt.Fprint(os.Stdout, "\033[?25h\033[0m")
 }
 
 // Close stops the TUI: unsubscribes, restores terminal, prints final newline.
