@@ -19,7 +19,7 @@ var (
 	tokyoDark   = lipgloss.Color("#1f2335")
 
 	tokyoBox = lipgloss.NewStyle().
-			BorderStyle(lipgloss.RoundedBorder()).
+			Border(lipgloss.RoundedBorder()).
 			BorderForeground(tokyoPurple).
 			Background(tokyoBg).
 			Foreground(tokyoFg).
