@@ -307,6 +307,7 @@ func main() {
 	agentDryRun := flag.Bool("dry-run", true, "dry-run mode for execution agent (simulate orders)")
 	agentDuration := flag.Duration("agent-duration", 15*time.Second, "runtime duration for dual-agent prototype")
 	agentSpaceFile := flag.String("space-file", "/tmp/opencode/agent_space.json", "file path for common agent space state")
+	tuiEnabled := flag.Bool("tui", true, "dual-agent: render live dashboard at the bottom of the terminal (auto-disables on non-TTY)")
 	schemaTargets := flag.String("targets-from-schema", "", "use GUARANTEED/TIGHT markets from schema JSON as targets")
 	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
 	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")
@@ -351,6 +352,7 @@ func main() {
 			dryRun:         *agentDryRun,
 			duration:       *agentDuration,
 			spaceFile:      *agentSpaceFile,
+			tui:            *tuiEnabled,
 			targetFile:     *tickersFlag,
 			schemaTargets:  *schemaTargets,
 			maxOrderSize:   *maxOrderSize,

@@ -50,6 +50,13 @@ kalshi-scan --dual-agent --dry-run            # research + simulated execution
 kalshi-scan --dual-agent --vector-infer --dry-run   # + vector kNN agent
 ```
 
+In dual-agent mode a live terminal dashboard is drawn at the bottom of the
+screen by default: uptime, signal/book counts, order tallies, top signals and a
+rolling event tail. It never owns stdout — normal logs keep printing as before
+— and silently disables itself when stdout is not a TTY (pipes, CI, logs).
+Turn it off with `--tui=false`. In tmux it renders in the pane just like any
+other full-screen terminal program.
+
 Run `kalshi-scan --help-all` for the full manual: all flags, architecture,
 feed registry, model documentation, and honest caveats.
 

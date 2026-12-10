@@ -282,6 +282,16 @@ FULL MANUAL
      TIGHT entries      -> Category "book".
      --max-order-size and --exec-min-edge now flow through to the executor.
 
+  I. LIVE DASHBOARD (--tui, default true)
+     Dual-agent mode draws a compact dashboard pinned to the bottom of a real
+     terminal: uptime, signal/book counts, order tallies, top signals, and a
+     rolling event tail. It redraws in place from an AgentSpace snapshot and a
+     rolling event buffer, both read under the same locks as the agents.
+     The dashboard never owns stdout: research/executor/feed logs keep printing
+     normally. On a non-TTY (pipe, CI, log file) it auto-disables with zero
+     output and zero behavior change; --tui=false disables it explicitly.
+     Works in tmux, screen, and any full-screen terminal emulator.
+
 9.1 MODEL LIMITS (read before trusting the numbers)
      - EWMA vol needs ~20 ticks to be meaningful; before that it is the seed
        value, and signals carry seed-based confidence.

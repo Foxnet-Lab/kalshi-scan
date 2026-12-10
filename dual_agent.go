@@ -20,6 +20,7 @@ type dualAgentOpts struct {
 	schemaTargets  string
 	maxOrderSize   float64
 	minEdge        float64
+	tui            bool
 	vectorInfer    bool
 	vectorStore    string
 	vectorK        int
@@ -183,6 +184,18 @@ func runDualAgentMode(o dualAgentOpts) {
 	// Seed the shared space synchronously so the executor has data at t=0.
 	feedHub.PollAllOnce()
 
+	// Optional live dashboard. Renders at the bottom of the terminal without
+	// touching the log stream; silently disabled on non-TTY or --tui=false.
+	var tui *TUI
+	if o.tui {
+		tui = NewTUI(space, true)
+		if tui.enabled {
+			go tui.Pump()
+			go tui.RenderLoop(1 * time.Second)
+			fmt.Println("TUI: live dashboard active (disable with --tui=false)")
+		}
+	}
+
 	// All agents run concurrently, communicating only through the shared AgentSpace.
 	go researcher.Run(ctx)
 	go feedHub.Run(ctx)
@@ -230,6 +243,11 @@ func runDualAgentMode(o dualAgentOpts) {
 
 	<-ctx.Done()
 	cancel()
+
+	// Stop the dashboard before the final flush so the summary prints clean.
+	if tui != nil {
+		tui.Close()
+	}
 
 	// Final flush of shared state.
 	if err := space.SaveToFile(); err != nil {

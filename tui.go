@@ -1,0 +1,317 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/term"
+)
+
+// TUI: an OPTIONAL, non-intrusive live dashboard.
+//
+// Design contract: the TUI never owns stdout. All normal command output
+// (researcher, executor, feed logs) keeps printing exactly as before. The
+// dashboard renders BELOW the log stream, pinned to the bottom of the
+// terminal, redrawing in place. If the terminal is not a TTY, or the user
+// passes --tui=false, nothing changes: zero behavioral difference.
+//
+// Implementation notes:
+//   - Renders from an AgentSpace snapshot + a rolling event tail, both read
+//     through the same locks as everything else, so it cannot corrupt state.
+//   - Raw mode is required so the erase-cursor sequence is not garbled by
+//     the terminal driver's ONLCR translation; every \n we emit is paired
+//     with \r\n manually.
+//   - The pad-then-draw approach assumes no interleaved writes DURING a
+//     render; interleaved log lines between renders are fine (next render
+//     erases the stale block and re-pins).
+
+type TUI struct {
+	space    *AgentSpace
+	events   chan AgentEvent
+	mu       sync.Mutex
+	tail     []AgentEvent // rolling event tail (latest last)
+	maxTail  int
+	start    time.Time
+	done     chan struct{}
+	enabled  bool
+	fd       int
+	oldState *term.State
+	// counters
+	placed, pulled, filled int
+	renders                int
+	lastLines              int
+}
+
+func NewTUI(space *AgentSpace, enabled bool) *TUI {
+	t := &TUI{
+		space:   space,
+		events:  space.Subscribe(200),
+		maxTail: 6,
+		start:   time.Now().UTC(),
+		done:    make(chan struct{}),
+		enabled: enabled,
+		fd:      int(os.Stdout.Fd()),
+	}
+	if enabled {
+		if term.IsTerminal(t.fd) {
+			if st, err := term.MakeRaw(t.fd); err == nil {
+				t.oldState = st
+			}
+		}
+		if t.oldState == nil {
+			// not a TTY: degrade silently to disabled
+			t.enabled = false
+			space.Unsubscribe(t.events)
+		}
+	}
+	return t
+}
+
+// Pump consumes events into the tail. Call from a goroutine.
+func (t *TUI) Pump() {
+	for {
+		select {
+		case <-t.done:
+			return
+		case ev, ok := <-t.events:
+			if !ok {
+				return
+			}
+			t.mu.Lock()
+			t.tail = append(t.tail, ev)
+			if len(t.tail) > t.maxTail {
+				t.tail = t.tail[len(t.tail)-t.maxTail:]
+			}
+			switch ev.Type {
+			case EventOrderPlaced:
+				t.placed++
+			case EventOrderPulled:
+				t.pulled++
+			case EventOrderFilled:
+				t.filled++
+			}
+			t.mu.Unlock()
+		}
+	}
+}
+
+// RenderLoop redraws the dashboard every interval until done. Call from a goroutine.
+func (t *TUI) RenderLoop(interval time.Duration) {
+	tk := time.NewTicker(interval)
+	defer tk.Stop()
+	for {
+		select {
+		case <-t.done:
+			t.finalize()
+			return
+		case <-tk.C:
+			t.render()
+		}
+	}
+}
+
+// countTerminalLines walks the wrapped lines of a string in the current width.
+func countTerminalLines(s string, width int) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		cells := len([]rune(line))
+		if cells == 0 {
+			n++
+			continue
+		}
+		if width > 0 && cells > width {
+			n += (cells + width - 1) / width
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func (t *TUI) render() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	w, h, err := term.GetSize(t.fd)
+	if err != nil {
+		return
+	}
+	// Some ptys (e.g. `script` with no attached client) report a 0x0 window.
+	// Fall back to a sane default instead of refusing to render.
+	if w <= 20 {
+		w = 100
+	}
+	if h < 10 {
+		h = 24
+	}
+
+	snap := t.space.Snapshot()
+	var b strings.Builder
+
+	b.WriteString("\r\n")
+	b.WriteString(t.rule(w, "LIVE DASHBOARD"))
+	b.WriteString(t.kvRow(w, "uptime", time.Since(t.start).Round(time.Second).String()))
+	b.WriteString(t.kvRow(w, "signals / books", fmt.Sprintf("%d / %d",
+		len(snap["signals"].(map[string]EnrichedSignal)), len(snap["books"].(map[string]BookSnapshot)))))
+	b.WriteString(t.kvRow(w, "orders placed/pulled/filled", fmt.Sprintf("%d / %d / %d", t.placed, t.pulled, t.filled)))
+
+	// Orders summary
+	orders := snap["orders"].(map[string]*ManagedOrder)
+	resting, cancelled, filled := 0, 0, 0
+	for _, o := range orders {
+		switch o.Status {
+		case "RESTING":
+			resting++
+		case "CANCELLED":
+			cancelled++
+		case "FILLED":
+			filled++
+		}
+	}
+	b.WriteString(t.kvRow(w, "resting / cancelled / filled", fmt.Sprintf("%d / %d / %d", resting, cancelled, filled)))
+
+	// Top signals by |prob-0.5| (most interesting first), compact
+	sig := snap["signals"].(map[string]EnrichedSignal)
+	keys := make([]string, 0, len(sig))
+	for k := range sig {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return mathAbs(sig[keys[i]].TrueProbYES-0.5) > mathAbs(sig[keys[j]].TrueProbYES-0.5)
+	})
+	n := len(keys)
+	if n > 6 {
+		n = 6
+	}
+	if n > 0 {
+		b.WriteString(t.subRule(w, "top signals"))
+		for i := 0; i < n; i++ {
+			s := sig[keys[i]]
+			b.WriteString(t.sigRow(w, keys[i], s))
+		}
+	}
+
+	// Event tail
+	tail := make([]AgentEvent, len(t.tail))
+	copy(tail, t.tail)
+	if len(tail) > 0 {
+		b.WriteString(t.subRule(w, "event tail"))
+		for i := len(tail) - 1; i >= 0; i-- {
+			ev := tail[i]
+			line := fmt.Sprintf("  %-13s %-8s %s", string(ev.Type), truncStr(ev.Ticker, 24), ev.Timestamp.Format("15:04:05"))
+			b.WriteString(t.fit(line, w))
+		}
+	}
+
+	out := b.String()
+
+	// Erase the previous block, then re-draw pinned at the bottom.
+	if t.lastLines > 0 {
+		// cursor up lastLines lines, then clear from cursor down
+		fmt.Fprintf(os.Stdout, "\x1b[%dA\x1b[J", t.lastLines)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	used := 0
+	for _, l := range lines {
+		used += countTerminalLines(l, w)
+	}
+	if pad := h - used - 1; pad > 0 {
+		fmt.Fprint(os.Stdout, strings.Repeat("\r\n", pad))
+	}
+	fmt.Fprint(os.Stdout, out)
+	t.lastLines = used
+	t.renders++
+}
+
+func (t *TUI) rule(w int, title string) string {
+	if w < len(title)+8 {
+		return title + "\r\n"
+	}
+	dash := w - len(title) - 4
+	left := dash / 2
+	return fmt.Sprintf("%s %s %s\r\n", strings.Repeat("─", left), title, strings.Repeat("─", dash-left))
+}
+
+func (t *TUI) subRule(w int, title string) string {
+	if w < len(title)+6 {
+		return title + "\r\n"
+	}
+	return fmt.Sprintf("── %s %s\r\n", title, strings.Repeat("─", maxInt(0, w-len(title)-6)))
+}
+
+func (t *TUI) kvRow(w int, k, v string) string {
+	line := fmt.Sprintf("  %-30s %s", k, v)
+	return t.fit(line, w)
+}
+
+func (t *TUI) sigRow(w int, ticker string, s EnrichedSignal) string {
+	line := fmt.Sprintf("  %-28s p=%4.2f conf=%4.2f %-8s %-14s %s",
+		truncStr(ticker, 28), s.TrueProbYES, s.Confidence, s.Action, truncStr(s.Source, 14), truncStr(s.Rationale, 28))
+	return t.fit(line, w)
+}
+
+func (t *TUI) fit(line string, w int) string {
+	if w <= 0 {
+		return line + "\r\n"
+	}
+	return truncStr(line, w-1) + "\r\n"
+}
+
+func (t *TUI) finalize() {
+	if t.oldState != nil {
+		_ = term.Restore(t.fd, t.oldState)
+		t.oldState = nil
+	}
+	fmt.Fprint(os.Stdout, "\r\n")
+}
+
+// Close stops the TUI: unsubscribes, restores terminal, prints final newline.
+func (t *TUI) Close() {
+	select {
+	case <-t.done:
+		return
+	default:
+	}
+	close(t.done)
+	t.space.Unsubscribe(t.events)
+	// give the render loop a beat to exit cleanly (restore terminal state)
+	time.Sleep(1200 * time.Millisecond)
+	t.mu.Lock()
+	restored := t.oldState != nil
+	if restored {
+		_ = term.Restore(t.fd, t.oldState)
+		t.oldState = nil
+	}
+	t.mu.Unlock()
+	if restored {
+		fmt.Fprint(os.Stdout, "\r\n")
+	}
+}
+
+func truncStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 1 {
+		return s[:1]
+	}
+	return s[:n-1] + "…"
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func mathAbs(x float64) float64 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
