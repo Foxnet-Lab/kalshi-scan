@@ -141,6 +141,7 @@ func (t *TUI) render() {
 	defer t.mu.Unlock()
 
 	w, h, err := term.GetSize(t.fd)
+	fmt.Fprintln(os.Stderr, "RENDER GETSIZE w=", w, "h=", h, "err=", err)
 	if err != nil {
 		w, h = 100, 30
 	}
