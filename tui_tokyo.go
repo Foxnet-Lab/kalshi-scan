@@ -19,12 +19,12 @@ var (
 	tokyoDark   = lipgloss.Color("#1f2335")
 
 	tokyoBox = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			BorderStyle(lipgloss.RoundedBorder()).
 			BorderForeground(tokyoPurple).
 			Background(tokyoBg).
 			Foreground(tokyoFg).
 			Padding(1, 2).
-			Width(98)
+			Width(94)
 
 	tokyoHeader = lipgloss.NewStyle().
 			Bold(true).
@@ -62,40 +62,40 @@ func renderTokyoDashboard(uptime string, sigsCount, booksCount int, placed, pull
 	Ticker string
 	S      EnrichedSignal
 }, tail []AgentEvent) string {
-	title := tokyoHeader.Render("⚡ KALSHI HIGH-FREQUENCY TRADING ENGINE [TOKYO NIGHT] ⚡")
+	title := tokyoHeader.Render("⚡ KALSHI HFT ENGINE [TOKYO NIGHT] ⚡")
 
 	rows := []string{
 		title,
 		"",
 		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:               "), tokyoVal.Render(uptime)),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:      "), tokyoVal.Render(fmt.Sprintf("%d signals / %d books", sigsCount, booksCount))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity:              "), tokyoVal.Render(fmt.Sprintf("%d Placed / %d Pulled / %d Filled", placed, pulled, filled))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database:             "), tokyoVal.Render(fmt.Sprintf("%d Records / %.4f Brier (%d held-out)", storeCount, brier, held))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders:              "), tokyoVal.Render(fmt.Sprintf("%d Resting / %d Cancelled / %d Filled", resting, cxl, filledOrders))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:      "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity (P/P/F):      "), tokyoVal.Render(fmt.Sprintf("%d / %d / %d", placed, pulled, filled))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database (Rec/Brier): "), tokyoVal.Render(fmt.Sprintf("%d / %.4f (%d held)", storeCount, brier, held))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders (R/C/F):      "), tokyoVal.Render(fmt.Sprintf("%d / %d / %d", resting, cxl, filledOrders))),
 	}
 
 	if len(topSigs) > 0 {
-		rows = append(rows, "", tokyoSubHeader.Render("── Top Signals (Ranked by Edge Magnitude) ────────────────────────"))
+		rows = append(rows, "", tokyoSubHeader.Render("── Top Signals ─────────────────────────────────────────"))
 		for _, ts := range topSigs {
 			s := ts.S
 			badge := tokyoActive.Render("ACTIVE")
 			if s.Action != ActionActive {
 				badge = tokyoInactive.Render(string(s.Action))
 			}
-			line := fmt.Sprintf("  %-38s Prob=%.2f Conf=%.2f %s", ts.Ticker, s.TrueProbYES, s.Confidence, badge)
+			line := fmt.Sprintf("  %-26s p=%4.2f conf=%4.2f %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
 			rows = append(rows, line)
 		}
 	}
 
 	if len(tail) > 0 {
-		rows = append(rows, "", tokyoSubHeader.Render("── Real-Time Event Tail ──────────────────────────────────────────"))
+		rows = append(rows, "", tokyoSubHeader.Render("── Event Tail ──────────────────────────────────────────"))
 		for i := len(tail) - 1; i >= 0; i-- {
 			ev := tail[i]
-			line := fmt.Sprintf("  %-16s %-32s [%s]", string(ev.Type), ev.Ticker, ev.Timestamp.Format("15:04:05"))
+			line := fmt.Sprintf("  %-14s %-12s %s", string(ev.Type), truncStr(ev.Ticker, 24), ev.Timestamp.Format("15:04:05"))
 			rows = append(rows, lipgloss.NewStyle().Foreground(tokyoOrange).Render(line))
 		}
 	}
 
 	content := strings.Join(rows, "\r\n")
-	return tokyoBox.Render(content)
+	return "\r\n" + tokyoBox.Render(content) + "\r\n"
 }

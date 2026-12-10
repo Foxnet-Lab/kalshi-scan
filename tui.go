@@ -52,7 +52,7 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		space:   space,
 		store:   store,
 		events:  space.Subscribe(200),
-		maxTail: 10,
+		maxTail: 6,
 		start:   time.Now().UTC(),
 		done:    make(chan struct{}),
 		enabled: enabled,
@@ -63,9 +63,11 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 			if st, err := term.MakeRaw(t.fd); err == nil {
 				t.oldState = st
 			}
-		} else {
-			// In tmux/screen or non-interactive pty, force enable without MakeRaw
-			t.enabled = true
+		}
+		if t.oldState == nil {
+			// not a TTY: degrade silently to disabled
+			t.enabled = false
+			space.Unsubscribe(t.events)
 		}
 	}
 	return t
@@ -142,7 +144,7 @@ func (t *TUI) render() {
 
 	w, h, err := term.GetSize(t.fd)
 	if err != nil {
-		w, h = 100, 30
+		return
 	}
 	// Some ptys (e.g. `script` with no attached client) report a 0x0 window.
 	// Fall back to a sane default instead of refusing to render.
@@ -193,8 +195,8 @@ func (t *TUI) render() {
 		S      EnrichedSignal
 	}
 	n := len(keys)
-	if n > 8 {
-		n = 8
+	if n > 5 {
+		n = 5
 	}
 	for i := 0; i < n; i++ {
 		topSigs = append(topSigs, struct {
@@ -208,11 +210,21 @@ func (t *TUI) render() {
 
 	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
-	// Professional full-screen / status panel render: clear screen and home cursor
-	fmt.Fprint(os.Stdout, "\033[2J\033[H")
-	formatted := strings.ReplaceAll(out, "\n", "\r\n")
-	fmt.Fprint(os.Stdout, formatted)
-	t.lastLines = len(strings.Split(out, "\n"))
+	// Erase the previous block, then re-draw pinned at the bottom.
+	if t.lastLines > 0 {
+		// cursor up lastLines lines, then clear from cursor down
+		fmt.Fprintf(os.Stdout, "\x1b[%dA\x1b[J", t.lastLines)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	used := 0
+	for _, l := range lines {
+		used += countTerminalLines(l, w)
+	}
+	if pad := h - used - 1; pad > 0 {
+		fmt.Fprint(os.Stdout, strings.Repeat("\r\n", pad))
+	}
+	fmt.Fprint(os.Stdout, out)
+	t.lastLines = used
 	t.renders++
 }
 
