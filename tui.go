@@ -101,8 +101,12 @@ func (t *TUI) Pump() {
 	}
 }
 
-// RenderLoop redraws the dashboard every interval until done. Call from a goroutine.
+// RenderLoop clears the screen and redraws the dashboard immediately, then every interval.
 func (t *TUI) RenderLoop(interval time.Duration) {
+	// Clear screen and move cursor home immediately on startup
+	fmt.Fprint(os.Stdout, "\033[2J\033[H")
+	t.render()
+
 	tk := time.NewTicker(interval)
 	defer tk.Stop()
 	for {
