@@ -214,8 +214,8 @@ func (a *InferenceAgent) Step() {
 		// agent refuses to publish tradeable ACTIVE signals until enough
 		// genuinely labeled analogues exist. Snapshotting continues regardless.
 		if neighbors < a.minLabeledNeighbors {
-			fmt.Printf("[VECTOR] %s: %d labeled neighbors < %d required; snapshot-only (no trade signal)\n",
-				sig.Ticker, neighbors, a.minLabeledNeighbors)
+			// 			fmt.Printf("[VECTOR] %s: %d labeled neighbors < %d required; snapshot-only (no trade signal)\n",
+			// 				sig.Ticker, neighbors, a.minLabeledNeighbors)
 			continue
 		}
 
@@ -247,7 +247,7 @@ func (a *InferenceAgent) Step() {
 			ExpiresAt:     sig.ExpiresAt,
 		}
 		a.space.PublishSignal(out)
-		fmt.Printf("[VECTOR] %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n", sig.Ticker, calibrated, price, edge, neighbors)
+		// 		fmt.Printf("[VECTOR] %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n", sig.Ticker, calibrated, price, edge, neighbors)
 	}
 
 	if a.path != "" && a.steps%10 == 0 {
