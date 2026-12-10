@@ -318,6 +318,8 @@ func main() {
 	vectorIndex := flag.String("vector-index", "hnsw", "vector index: hnsw (in-process HNSW) or exact (brute force)")
 	vectorCapacity := flag.Int("vector-capacity", 200000, "HNSW max elements")
 	vectorEFSearch := flag.Int("vector-ef-search", 256, "HNSW efSearch (higher = better recall, more latency)")
+	importLabels := flag.String("import-labels", "", "import labeled production markets (labels.ndjson) into a vector store")
+	importStore := flag.String("import-store", "/tmp/opencode/vectors_prod_labeled.json", "vector store path for --import-labels (separate from live store)")
 	minLiq := flag.Float64("min-liq", 10, "schema: min liquidity score 0-100")
 	minDepth := flag.Int("min-depth", 100, "schema: min combined contract depth")
 	actionableOnly := flag.Bool("actionable", true, "schema: only GUARANTEED/ARB classes")
@@ -335,6 +337,13 @@ func main() {
 	flag.Parse()
 
 	if handleHelpFlags(*helpShort, *helpLong, *helpAll) {
+		return
+	}
+
+	// Import real production labels into a dedicated vector store. No network,
+	// no orders -- pure local conversion of collected settled markets.
+	if *importLabels != "" {
+		runImportLabels(*importLabels, *importStore)
 		return
 	}
 
