@@ -141,7 +141,7 @@ func (t *TUI) render() {
 	defer t.mu.Unlock()
 
 	w, h, err := term.GetSize(t.fd)
-		if err != nil {
+	if err != nil {
 		w, h = 100, 30
 	}
 	// Some ptys (e.g. `script` with no attached client) report a 0x0 window.
@@ -208,21 +208,10 @@ func (t *TUI) render() {
 
 	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
-	// Erase the previous block, then re-draw pinned at the bottom.
-	if t.lastLines > 0 {
-		// cursor up lastLines lines, then clear from cursor down
-		fmt.Fprintf(os.Stdout, "\x1b[%dA\x1b[J", t.lastLines)
-	}
-	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-	used := 0
-	for _, l := range lines {
-		used += countTerminalLines(l, w)
-	}
-	if pad := h - used - 1; pad > 0 {
-		fmt.Fprint(os.Stdout, strings.Repeat("\r\n", pad))
-	}
+	// Redraw cleanly using ANSI home + clear
+	fmt.Fprint(os.Stdout, "\033[H")
 	fmt.Fprint(os.Stdout, out)
-	t.lastLines = used
+	t.lastLines = len(strings.Split(out, "\n"))
 	t.renders++
 }
 
