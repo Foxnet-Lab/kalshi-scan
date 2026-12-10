@@ -208,11 +208,21 @@ func (t *TUI) render() {
 
 	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
-	// Clear entire screen and home cursor, then draw
-	fmt.Fprint(os.Stdout, "\033[2J\033[H")
+	// Erase the previous block, then re-draw pinned at the bottom.
+	if t.lastLines > 0 {
+		fmt.Fprintf(os.Stdout, "\x1b[%dA\x1b[J", t.lastLines)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	used := 0
+	for _, l := range lines {
+		used += countTerminalLines(l, w)
+	}
+	if pad := h - used - 1; pad > 0 {
+		fmt.Fprint(os.Stdout, strings.Repeat("\r\n", pad))
+	}
 	formatted := strings.ReplaceAll(out, "\n", "\r\n")
 	fmt.Fprint(os.Stdout, formatted)
-	t.lastLines = len(strings.Split(out, "\n"))
+	t.lastLines = used
 	t.renders++
 }
 
