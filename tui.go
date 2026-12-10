@@ -208,7 +208,7 @@ func (t *TUI) render() {
 	tail := make([]AgentEvent, len(t.tail))
 	copy(tail, t.tail)
 
-	out := renderBadassDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
+	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
 	// Erase the previous block, then re-draw pinned at the bottom.
 	if t.lastLines > 0 {
