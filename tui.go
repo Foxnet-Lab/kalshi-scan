@@ -59,9 +59,13 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		fd:      int(os.Stdout.Fd()),
 	}
 	if enabled {
-		// Force enable TUI rendering even if FD isn't classified as raw tty in background pty
-		if st, err := term.MakeRaw(t.fd); err == nil {
-			t.oldState = st
+		if term.IsTerminal(t.fd) {
+			if st, err := term.MakeRaw(t.fd); err == nil {
+				t.oldState = st
+			}
+		} else {
+			// In tmux/screen or non-interactive pty, force enable without MakeRaw
+			t.enabled = true
 		}
 	}
 	return t
