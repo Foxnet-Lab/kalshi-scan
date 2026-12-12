@@ -63,13 +63,8 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 	}
 	if enabled {
 		// tmux presents a real TTY; do not require MakeRaw to enable the dashboard.
-		// Raw mode is unnecessary for fixed-frame rendering and corrupts normal stdout.
-		if term.IsTerminal(t.fd) {
-			t.enabled = true
-		} else {
-			t.enabled = false
-			space.Unsubscribe(t.events)
-		}
+		// Remote tmux sessions often report terminal=false but still accept frames.
+		t.enabled = true
 	}
 	return t
 }
