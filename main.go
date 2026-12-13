@@ -464,7 +464,7 @@ func main() {
 	schemaLoop := flag.Bool("schema-loop", false, "schema: run the sweep continuously in the background (throttled)")
 	schemaLoopEvery := flag.Duration("schema-loop-every", 10*time.Minute, "schema-loop: pause between sweep passes")
 	schemaFullEvery := flag.Int("schema-full-every", 6, "schema-loop: run a full board walk every N passes (others are cheap book refreshes)")
-	schemaRPM := flag.Float64("schema-rpm", 120, "schema-loop: cap sweeper API requests per minute so other calls keep their share")
+	schemaRPM := flag.Float64("schema-rpm", 480, "schema-loop: cap sweeper API requests per minute so other calls keep their share (480 = 8/s; with the engine at 12/s this fills the 20/s Basic read budget)")
 	schemaOut := flag.String("schema-out", defaultKalshiHome()+"/data/schema.json", "schema mode output file")
 	refreshFlag := flag.Bool("refresh", false, "ignore ticker cache")
 	baseURL := flag.String("base", "https://external-api.demo.kalshi.co/trade-api/v2", "API base URL")

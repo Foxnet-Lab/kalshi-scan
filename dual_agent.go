@@ -253,13 +253,16 @@ func runDualAgentMode(o dualAgentOpts) {
 	// but research still uses live public data sources directly.
 	var client *Client
 	cfg := Config{
-		BaseURL:    o.baseURL,
-		APIKeyID:   o.keyID,
-		KeyPath:    o.keyPath,
-		Workers:    4,
-		TokenCost:  10,
-		BucketCap:  600,
-		RefillRate: 200,
+		BaseURL:   o.baseURL,
+		APIKeyID:  o.keyID,
+		KeyPath:   o.keyPath,
+		Workers:   4,
+		TokenCost: 10,
+		// Basic-tier read budget is 200 tokens/s = 20 req/s total on the key.
+		// Engine takes ~12 req/s, the background sweeper ~8 req/s (480 rpm),
+		// so the combined plan fits the real limit instead of 429-ing.
+		BucketCap:  360,
+		RefillRate: 120,
 	}
 	if c, err := NewClient(cfg); err == nil {
 		client = c
