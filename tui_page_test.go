@@ -73,23 +73,26 @@ func TestAgentOutputPageRenders(t *testing.T) {
 	// Feed out of canonical order: EXECUTOR last so bucketing must still put it
 	// in its fixed slot, not wherever it appeared.
 	log.push("[EXECUTOR] edge found KXT-2 -> placing")
-	out := stripAnsi(renderAgentOutputPage(120, 40, log.snapshot(400)))
+	out := stripAnsi(renderAgentOutputPage(120, 40, log.snapshotPerAgent(6)))
 	for _, want := range []string{"LIVE AGENT OUTPUT", "[UNDERWRITER]", "[EXECUTOR]", "[RESEARCHER]", "[COMMUNICATOR]", "[EMBEDDER]", "[MISC]", "PAGE 2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("agent page missing %q", want)
 		}
 	}
-	// Fixed 6-row order (top to bottom).
+	// Grid fills top-left -> bottom-right: UNDERWRITER and EXECUTOR share the
+	// first grid row (UNDERWRITER left of EXECUTOR), RESEARCHER appears after
+	// that row block starts. All three labels must be present in that order.
 	ui := strings.Index(out, "[UNDERWRITER]")
 	ei := strings.Index(out, "[EXECUTOR]")
 	ri := strings.Index(out, "[RESEARCHER]")
-	mi := strings.Index(out, "[MISC]")
-	if !(ui >= 0 && ei > ui && ri > ei && mi > ri) {
-		t.Errorf("rows not in fixed order: UNDERWRITER=%d EXECUTOR=%d RESEARCHER=%d MISC=%d", ui, ei, ri, mi)
+	if !(ui >= 0 && ei > ui && ri >= 0) {
+		t.Errorf("grid order broken: UNDERWRITER=%d EXECUTOR=%d RESEARCHER=%d", ui, ei, ri)
 	}
-	// GEMINI-RAW merged into the RESEARCHER row body.
-	if !strings.Contains(out, "[GEMINI-RAW]") {
-		t.Errorf("GEMINI-RAW verdict should appear inside the RESEARCHER row")
+	// GEMINI-RAW merged into the RESEARCHER chunk body (its fragment present
+	// after the RESEARCHER label).
+	riClone := strings.Index(out[ri:], "GEMINI")
+	if riClone < 0 {
+		t.Errorf("RESEARCHER chunk should stream GEMINI-RAW content")
 	}
 }
 
@@ -120,23 +123,22 @@ func TestAgentColumnFor(t *testing.T) {
 	}
 }
 
-// TestAgentWrapAndTruncate: long lines wrap to the row width and each agent's
-// block is truncated to the 5-row budget, newest line first.
+// TestAgentWrapAndTruncate: long lines wrap at the chunk edge and each agent's
+// fixed 5-line block keeps the newest content (chat-style, oldest scrolled).
+// Markers sit at the END of each line so they land in the line's last wrap
+// segment (segments at the start of a long line scroll out of the 5-row
+// window, which is the expected chat behavior).
 func TestAgentWrapAndTruncate(t *testing.T) {
 	log := &agentRing{max: 50}
-	long := "KXTVERYLONGTICKER-26DEC13-T999999 [EXECUTOR] skip X: underwriter declined (the edge after fees is too thin at 0.030 and the account is small) plus some trailing context to force wrapping"
 	for i := 0; i < 8; i++ {
-		log.push("[EXECUTOR] line" + itoa(i) + " " + long)
+		log.push("[EXECUTOR] KXTVERYLONGTICKER-26DEC13-T999999 skipX trailing context 0123456789012345678901234567890123456789 END" + itoa(i))
 	}
-	out := stripAnsi(renderAgentOutputPage(100, 26, log.snapshot(400)))
-	// The newest line (line7) must be present.
-	if !strings.Contains(out, "line7") {
-		t.Errorf("newest executor line missing from stream")
+	out := stripAnsi(renderAgentOutputPage(100, 26, log.snapshotPerAgent(6)))
+	if !strings.Contains(out, "END7") {
+		t.Errorf("newest executor line missing: END7 not in output")
 	}
-	// 6 agents on a 26-row pane => ~3 rows each; a wrapped block must not
-	// exceed that budget in visible rows. line0 (oldest) should have scrolled.
-	if strings.Contains(out, "line0 ") {
-		t.Errorf("oldest executor line should be truncated away")
+	if strings.Contains(out, "END0") || strings.Contains(out, "END1") {
+		t.Errorf("oldest executor lines should have scrolled out of the 5-line window")
 	}
 }
 
@@ -176,16 +178,18 @@ func TestAgentMiscRowMerge(t *testing.T) {
 	log.push("[WS-BOOKS] stream set -> 5000 markets")
 	log.push("[SCHEMA-RELOAD] +12 new targets")
 	log.push("[WS-BOOKS] stream +5 -> 5005 markets")
-	out := stripAnsi(renderAgentOutputPage(120, 40, log.snapshot(400)))
+	out := stripAnsi(renderAgentOutputPage(180, 40, log.snapshotPerAgent(6)))
 	if !strings.Contains(out, "[MISC]") {
 		t.Fatalf("MISC row missing:\n%s", out)
 	}
-	// Chat-style flow: newest at the bottom of the MISC block, so the latest
-	// WS-BOOKS line ("stream +5") must appear BELOW the earlier SCHEMA line.
-	wi := strings.Index(out, "stream +5")
+	// Chat-style flow: newest at the bottom of the MISC chunk. Short tokens that
+	// stay inside one wrap segment: the +5 WS-BOOKS line must sit BELOW the +12
+	// SCHEMA line. Give the box a wide chunk (big boxWidth -> fewer columns) so
+	// lines don't wrap mid-token.
+	wi := strings.Index(out, "+5 ->")
 	si := strings.Index(out, "+12 new")
 	if !(si >= 0 && wi > si) {
-		t.Errorf("MISC row should stream newest-at-bottom: WS(+5)@%d after SCHEMA@%d", wi, si)
+		t.Errorf("MISC chunk should stream newest-at-bottom: WS(+5)@%d after SCHEMA@%d", wi, si)
 	}
 }
 

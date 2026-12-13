@@ -282,13 +282,13 @@ func agentRowLabel(label string) string {
 	return lipgloss.NewStyle().Bold(true).Foreground(tokyoCyan).Render(label)
 }
 
-// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): one fixed row per agent
-// — UNDERWRITER / EXECUTOR / RESEARCHER / COMMUNICATOR / EMBEDDER / MISC —
-// each streaming that agent's newest captured lines chat-style: a fixed
-// 5-line block per agent, lines flowing bottom-ward (newest at the bottom,
-// like a terminal chat generation), each line wrapped at the screen edge, and
-// the oldest content scrolling off the top. Blocks are always exactly 5 rows
-// so the page layout never jumps.
+// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): six agent chunks
+// (UNDERWRITER / EXECUTOR / RESEARCHER / COMMUNICATOR / EMBEDDER / MISC)
+// arranged in a grid that fills top-left -> bottom-right, so a short pane
+// still fits all agents in columns instead of stacking 30 rows vertically.
+// Each chunk is a fixed 5-line block streaming chat-style: newest line wraps
+// at the chunk edge and lands at the bottom of the block; older lines scroll
+// off the top. All six chunks are always rendered, in stable order.
 func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
 	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
@@ -302,28 +302,53 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 
 	// Inner width excludes the dashboard box's border (2) + padding (4).
 	inner := boxWidth - 6
-	if inner < 30 {
-		inner = 30
+	if inner < 40 {
+		inner = 40
 	}
 
-	// Label column: fixed width so all rows align. Longest labels are
-	// "[UNDERWRITER]" and "[COMMUNICATOR]" (13 chars); pad to 14.
+	// Grid: how many agent chunks fit side by side. Each chunk needs at least
+	// ~56 columns (label 14 + text ~38) so a streamed line wraps at most twice
+	// before the 5-line chat window scrolls; on a normal 74-col inner pane that
+	// gives 1 column (6 rows of 5 = a scrollable stack), on wide panes 2.
 	const fixedBlockLines = 5
+	minChunkW := 56
+	cols := inner / minChunkW
+	if cols < 1 {
+		cols = 1
+	}
+	if cols > 2 {
+		cols = 2 // two side-by-side chunks is the readable maximum
+	}
+	sep := 1 // one '│' between column chunks
+	chunkW := (inner - sep*(cols-1)) / cols
+
+	// Per-chunk label column: must fit the longest agent name ("COMMUNICATOR" =
+	// 14 chars with brackets) so rows are never truncated; text gets the rest.
 	labelW := 14
-	textW := inner - labelW - 2 // gap between label column and text
+	textW := chunkW - labelW - 3 // label + gap
+	if textW < 8 {
+		textW = 8
+	}
 	indent := strings.Repeat(" ", labelW+1)
-	blankContinuation := strings.Repeat(" ", textW+1) // keep the 5th row height even when empty
 
-	rows := []string{title, pageRow, ""}
-	for _, row := range fixedAgentRowOrder {
-		cl := byRow[row]
-		label := agentRowLabel(padCell("["+row+"]", labelW))
+	// Build each agent's fixed-5-line chunk (chat-style, newest at bottom).
+	// Width discipline: pad PLAIN text before styling, never pad a string that
+	// already contains ANSI escape codes (escape runes != visible columns).
+	type chunk struct {
+		agent string
+		lines []string // exactly fixedBlockLines rows, each exactly chunkW visible cols
+	}
+	chunks := make([]chunk, 0, len(fixedAgentRowOrder))
+	for _, agent := range fixedAgentRowOrder {
+		cl := byRow[agent]
+		labelStyled := agentRowLabel(padCell("["+agent+"]", labelW)) // labelW visible, styles added after
 
-		// Build the wrapped stream chronologically (oldest -> newest) so the
-		// block reads top-to-bottom like a chat; the last 5 wrapped segments
-		// form the sliding window with the newest at line 5.
+		// Chronological stream (oldest -> newest); last 5 wrapped segments are
+		// the sliding window, newest ending on line 5. byRow is already
+		// oldest-first (newest-first input re-bucketed backwards), so iterate
+		// forward.
 		var stream []string
-		for i := len(cl) - 1; i >= 0; i-- { // byRow is newest-first; walk backwards
+		for i := 0; i < len(cl); i++ {
 			l := cl[i]
 			src := l.At.Format("15:04:05") + " " + l.Text
 			stream = append(stream, wrapRunes(src, textW)...)
@@ -332,55 +357,97 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 			stream = stream[len(stream)-fixedBlockLines:]
 		}
 
-		// Render exactly fixedBlockLines rows: first has the label, the rest
-		// indent under it; wrap beyond line 5 scrolls off the top.
-		block := make([]string, 0, fixedBlockLines)
-		lineInBlock := 0
-		for k := 0; k < len(stream); k++ {
-			if lineInBlock >= fixedBlockLines {
-				break
+		var block []string
+		if len(stream) == 0 {
+			block = append(block, labelStyled+" "+padCell(tokyoInactive.Render("waiting"), textW))
+		} else {
+			for k := 0; k < len(stream); k++ {
+				if k == 0 {
+					block = append(block, labelStyled+" "+padCell(stream[k], textW))
+				} else {
+					block = append(block, indent+" "+padCell(stream[k], textW))
+				}
 			}
-			if lineInBlock == 0 {
-				block = append(block, label+" "+stream[k])
-			} else {
-				block = append(block, indent+" "+stream[k])
-			}
-			lineInBlock++
 		}
-		// Pad to a fixed 5-line block (full line 5 height preserved).
-		for lineInBlock < fixedBlockLines {
-			if lineInBlock == 0 {
-				block = append(block, label+" "+tokyoInactive.Render("no output yet"))
-			} else {
-				block = append(block, indent+" "+blankContinuation)
-			}
-			lineInBlock++
+		for len(block) < fixedBlockLines {
+			block = append(block, indent+" "+strings.Repeat(" ", textW))
 		}
-		rows = append(rows, block...)
+		// Every row is now exactly labelW+1+textW = chunkW visible columns.
+		chunks = append(chunks, chunk{agent: agent, lines: block})
+	}
+
+	// Stitch chunks into rows filling top-left -> bottom-right.
+	rows := []string{title, pageRow, ""}
+	for r := 0; r < len(chunks); r += cols {
+		group := chunks[r : r+minInt(cols, len(chunks)-r)]
+		for lineIdx := 0; lineIdx < fixedBlockLines; lineIdx++ {
+			parts := make([]string, 0, len(group))
+			for ci := range group {
+				parts = append(parts, group[ci].lines[lineIdx])
+			}
+			rows = append(rows, strings.Join(parts, "│"))
+		}
 	}
 
 	return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
 }
 
-// wrapRunes splits s into segments of at most w runes (hard wrap, safe for
-// long tickers and JSON payloads; word-agnostic so nothing overflows).
+// minInt returns the smaller of a and b.
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// wrapRunes splits s into lines of at most w visible columns, preferring word
+// boundaries so tokens (tickers, JSON keys, END-markers) stay intact — like a
+// chat renderer. A single overlong unbroken token (e.g. a long ticker or a
+// minified JSON blob) is hard-broken as a last resort.
 func wrapRunes(s string, w int) []string {
 	if w < 1 {
 		w = 1
 	}
-	r := []rune(s)
-	if len(r) <= w {
-		return []string{s}
+	words := strings.Fields(s)
+	if len(words) == 0 {
+		// Whitespace-only: keep a single padded blank line.
+		return []string{""}
 	}
-	out := make([]string, 0, (len(r)+w-1)/w)
-	for i := 0; i < len(r); i += w {
-		end := i + w
-		if end > len(r) {
-			end = len(r)
+	var out []string
+	cur := ""
+	for _, word := range words {
+		if cur == "" {
+			cur = word
+			continue
 		}
-		out = append(out, string(r[i:end]))
+		probe := cur + " " + word
+		if len([]rune(probe)) <= w {
+			cur = probe
+			continue
+		}
+		out = append(out, cur)
+		cur = word
 	}
-	return out
+	if cur != "" {
+		out = append(out, cur)
+	}
+	// Hard-break any single word still wider than w (long ticker / JSON).
+	var fixed []string
+	for _, line := range out {
+		if len([]rune(line)) <= w {
+			fixed = append(fixed, line)
+			continue
+		}
+		r := []rune(line)
+		for i := 0; i < len(r); i += w {
+			end := i + w
+			if end > len(r) {
+				end = len(r)
+			}
+			fixed = append(fixed, string(r[i:end]))
+		}
+	}
+	return fixed
 }
 
 // cycCell pads a column header to the cell width in plain runes, then wraps
