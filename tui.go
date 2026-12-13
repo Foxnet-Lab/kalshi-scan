@@ -99,8 +99,9 @@ func (t *TUI) Pump() {
 
 // RenderLoop clears the screen and redraws the dashboard immediately, then every interval.
 func (t *TUI) RenderLoop(interval time.Duration) {
-	// Enter a fixed alternate-screen frame immediately.
-	fmt.Fprint(os.Stdout, "\033[?25l\033[2J\033[H")
+	// Enter the alternate screen so the dashboard owns a clean buffer and the
+	// main scrollback is untouched. Fixed-frame redraw inside.
+	fmt.Fprint(os.Stdout, "\033[?1049h\033[?25l\033[2J\033[H")
 	t.render()
 
 	tk := time.NewTicker(interval)
@@ -208,7 +209,7 @@ func (t *TUI) render() {
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode,
 	// no Lipgloss-dependent cursor arithmetic, no blank GetSize branch.
-	fmt.Fprint(os.Stdout, "\033[?25l\033[2J\033[H")
+	fmt.Fprint(os.Stdout, "\033[2J\033[H")
 	fmt.Fprint(os.Stdout, strings.ReplaceAll(out, "\n", "\r\n"))
 	t.lastLines = len(strings.Split(out, "\n"))
 	t.renders++
@@ -249,7 +250,7 @@ func (t *TUI) fit(line string, w int) string {
 }
 
 func (t *TUI) finalize() {
-	fmt.Fprint(os.Stdout, "\033[?25h\033[0m")
+	fmt.Fprint(os.Stdout, "\033[?25h\033[0m\033[?1049l")
 }
 
 // Close stops the TUI: unsubscribes, restores terminal, prints final newline.

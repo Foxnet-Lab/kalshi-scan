@@ -328,7 +328,11 @@ func main() {
 	refreshFlag := flag.Bool("refresh", false, "ignore ticker cache")
 	baseURL := flag.String("base", "https://external-api.demo.kalshi.co/trade-api/v2", "API base URL")
 	keyID := flag.String("key", os.Getenv("KALSHI_API_KEY_ID"), "Kalshi API key ID (or set KALSHI_API_KEY_ID)")
-	keyPath := flag.String("keyfile", "/home/user/.ssh/id_ed25519", "path to private key")
+	keyDefault := "/home/user/.ssh/id_ed25519"
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		keyDefault = home + "/.ssh/id_ed25519"
+	}
+	keyPath := flag.String("keyfile", keyDefault, "path to private key (default: ~/.ssh/id_ed25519)")
 	cores := flag.Int("cores", 0, "workers (default = NumCPU)")
 	batch := flag.Int("batch", 100, "tickers per batch call")
 	minSize := flag.Float64("min-size", 5, "minimum combined book size to list")
