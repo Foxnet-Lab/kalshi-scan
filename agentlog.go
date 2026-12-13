@@ -81,6 +81,41 @@ func (r *agentRing) tags() []string {
 	return out
 }
 
+// snapshotPerAgent returns the newest n lines per distinct agent tag (in
+// recency order per tag). This protects the agent page from any single
+// high-volume source (e.g. a flooding embedder) evicting every other row: each
+// agent keeps its own recent lines regardless of total ring pressure. Returns
+// a flat slice; callers can regroup by Tag.
+func (r *agentRing) snapshotPerAgent(n int) []agentLine {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n < 1 {
+		n = 1
+	}
+	// per-tag buckets, newest first (iterate ring backwards).
+	byTag := map[string][]agentLine{}
+	var order []string
+	seen := map[string]bool{}
+	for i := len(r.lines) - 1; i >= 0; i-- {
+		l := r.lines[i]
+		if !seen[l.Tag] {
+			seen[l.Tag] = true
+			order = append(order, l.Tag)
+		}
+		byTag[l.Tag] = append(byTag[l.Tag], l)
+	}
+	out := make([]agentLine, 0, len(order)*n)
+	for _, tag := range order {
+		cl := byTag[tag]
+		k := len(cl)
+		if k > n {
+			k = n
+		}
+		out = append(out, cl[:k]...)
+	}
+	return out
+}
+
 // stripAnsi removes ANSI SGR/cursor escape sequences from a log line.
 // Handles CSI (ESC [ params final), OSC (ESC ] ... BEL/ST), and single-char
 // escapes (ESC (A, ESC M, ...). Intermediate CSI bytes (0x20–0x3F, which

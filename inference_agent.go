@@ -260,8 +260,13 @@ func (a *InferenceAgent) Step() {
 			ExpiresAt:     sig.ExpiresAt,
 		}
 		a.space.PublishSignal(out)
-		fmt.Fprintf(os.Stderr, "[EMBEDDER] infer %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n",
-			sig.Ticker, calibrated, price, edge, neighbors)
+		// Infer line shares the same 5s throttle as snapshots so EMBEDDER's high
+		// vector activity cannot flood the agent-page ring and evict other rows.
+		if time.Since(a.lastEmbedLog) > 5*time.Second {
+			a.lastEmbedLog = time.Now()
+			fmt.Fprintf(os.Stderr, "[EMBEDDER] infer %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n",
+				sig.Ticker, calibrated, price, edge, neighbors)
+		}
 	}
 
 	if a.path != "" && a.steps%150 == 0 {

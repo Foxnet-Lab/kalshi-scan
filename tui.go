@@ -487,7 +487,7 @@ func (t *TUI) render() {
 
 	var outFinal string
 	if curPage == 2 {
-		outFinal = renderAgentOutputPage(w-6, h, agentLog.snapshot(400))
+		outFinal = renderAgentOutputPage(w-6, h, agentLog.snapshotPerAgent(6))
 	} else {
 		trimNext := false // drop the Next Close panel last (it's the most useful)
 		for {

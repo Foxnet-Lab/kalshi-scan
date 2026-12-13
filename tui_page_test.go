@@ -140,6 +140,35 @@ func TestAgentWrapAndTruncate(t *testing.T) {
 	}
 }
 
+// TestAgentLogRingPerAgent: a high-volume source must not evict other agents
+// from the per-agent snapshot (the pre-fix behavior when EMBEDDER flooded the
+// shared ring and every other row read "no output yet").
+func TestAgentLogRingPerAgent(t *testing.T) {
+	log := &agentRing{max: 600}
+	// Flood with embedder lines, then sprinkle one line from every other agent.
+	for i := 0; i < 500; i++ {
+		log.push("[EMBEDDER] infer KXT p=0.5 ask=0.5 edge=0 neighbors=5")
+	}
+	log.push("[UNDERWRITER] approve=true n=1")
+	log.push("[EXECUTOR] skip KXT: no book")
+	log.push("[COMMUNICATOR] {\"probability\":0.6}")
+	log.push("[SETTLE-ALARM] KXT resolved yes")
+
+	snap := log.snapshotPerAgent(4)
+	got := map[string]int{}
+	for _, l := range snap {
+		got[l.Tag]++
+	}
+	for _, want := range []string{"EMBEDDER", "UNDERWRITER", "EXECUTOR", "COMMUNICATOR", "SETTLE-ALARM"} {
+		if got[want] == 0 {
+			t.Errorf("snapshotPerAgent dropped %q (flooding evicted it)", want)
+		}
+	}
+	if got["EMBEDDER"] > 4 {
+		t.Errorf("EMBEDDER exceeded per-agent cap: %d", got["EMBEDDER"])
+	}
+}
+
 // TestAgentMiscRowMerge: WS-BOOKS and SCHEMA-RELOAD lines land in the MISC row
 // on the 6-row layout, so the MISC band streams both.
 func TestAgentMiscRowMerge(t *testing.T) {
