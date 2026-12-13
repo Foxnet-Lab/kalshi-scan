@@ -581,6 +581,14 @@ func (s *AgentSpace) UpdateLedgerFull(balance, portfolio float64, openOrders int
 	s.ledger.Balance = balance
 	s.ledger.Portfolio = portfolio
 	s.ledger.Equity = equity
+	// Re-baseline ledger files written before the equity field existed: a
+	// nonzero StartBalance with a zero StartEquity means the baseline predates
+	// the fix, so anchor the session at today's equity instead of reporting the
+	// whole account history as P/L.
+	if s.ledger.StartEquity == 0 && s.ledger.StartBalance != 0 {
+		s.ledger.StartBalance = balance
+		s.ledger.StartEquity = equity
+	}
 	s.ledger.RealizedPnL = equity - s.ledger.StartEquity
 	s.ledger.OpenOrders = openOrders
 	s.ledger.LastUpdated = now
