@@ -153,15 +153,24 @@ type AgentSpace struct {
 }
 
 // Ledger is the live bank ledger: account balance + portfolio value, dialed to
-// session start so realized P/L is honest.
+// session start so realized P/L is honest. P/L is measured on EQUITY
+// (balance + portfolio mark), not raw cash: buying a contract moves cash into
+// portfolio value, which is capital rotation, not a loss. The exchange's own
+// /portfolio/positions marks (current value, cost, realized, fees) feed the
+// unrealized/fee rows.
 type Ledger struct {
-	Balance      float64   `json:"balance_dollars"`
-	Portfolio    float64   `json:"portfolio_value_dollars"`
-	StartBalance float64   `json:"session_start_balance"`
-	SessionStart time.Time `json:"session_start"`
-	RealizedPnL  float64   `json:"realized_pnl"` // balance-delta over the session
-	OpenOrders   int       `json:"open_orders"`
-	LastUpdated  time.Time `json:"last_updated"`
+	Balance       float64   `json:"balance_dollars"`
+	Portfolio     float64   `json:"portfolio_value_dollars"`
+	Equity        float64   `json:"equity_dollars"` // balance + portfolio
+	StartBalance  float64   `json:"session_start_balance"`
+	StartEquity   float64   `json:"session_start_equity"`
+	SessionStart  time.Time `json:"session_start"`
+	RealizedPnL   float64   `json:"realized_pnl"` // equity delta over the session
+	UnrealizedPL  float64   `json:"unrealized_pnl,omitempty"`
+	FeesPaid      float64   `json:"fees_paid,omitempty"`
+	OpenPositions int       `json:"open_positions,omitempty"`
+	OpenOrders    int       `json:"open_orders"`
+	LastUpdated   time.Time `json:"last_updated"`
 }
 
 // NewAgentSpace creates a new shared agent space.
@@ -537,31 +546,49 @@ func (s *AgentSpace) broadcastLocked(ev AgentEvent) {
 	}
 }
 
-// EmitEvent broadcasts a caller-defined event to all subscribers without
-// mutating signal/order state. Used by the Gemini researcher to publish a
-// verdict trail for the TUI.
 // UpdateLedger writes the latest bank snapshot. The first write seeds the
-// session-start baseline; subsequent writes derive realized P/L.
+// session-start baseline (equity, not just cash); subsequent writes derive
+// P/L as EQUITY delta, so buying contracts (cash -> portfolio) never shows as
+// a fake loss. Optional position marks refine unrealized P/L + fees.
 func (s *AgentSpace) UpdateLedger(balance, portfolio float64, openOrders int) {
+	s.UpdateLedgerFull(balance, portfolio, openOrders, nil)
+}
+
+// UpdateLedgerFull is UpdateLedger plus exchange-reported position accounting.
+func (s *AgentSpace) UpdateLedgerFull(balance, portfolio float64, openOrders int, pos *PositionSummary) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
+	equity := balance + portfolio
 	if s.ledger.SessionStart.IsZero() {
 		s.ledger = Ledger{
 			Balance:      balance,
 			Portfolio:    portfolio,
+			Equity:       equity,
 			StartBalance: balance,
+			StartEquity:  equity,
 			SessionStart: now,
 			OpenOrders:   openOrders,
 			LastUpdated:  now,
+		}
+		if pos != nil {
+			s.ledger.UnrealizedPL = pos.UnrealizedPnl
+			s.ledger.FeesPaid = pos.FeesPaid
+			s.ledger.OpenPositions = pos.OpenCount
 		}
 		return
 	}
 	s.ledger.Balance = balance
 	s.ledger.Portfolio = portfolio
-	s.ledger.RealizedPnL = balance - s.ledger.StartBalance
+	s.ledger.Equity = equity
+	s.ledger.RealizedPnL = equity - s.ledger.StartEquity
 	s.ledger.OpenOrders = openOrders
 	s.ledger.LastUpdated = now
+	if pos != nil {
+		s.ledger.UnrealizedPL = pos.UnrealizedPnl
+		s.ledger.FeesPaid = pos.FeesPaid
+		s.ledger.OpenPositions = pos.OpenCount
+	}
 }
 
 // GetLedger returns a copy of the live bank ledger.

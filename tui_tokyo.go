@@ -103,12 +103,28 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 		} else if pnl > 0 {
 			pnlStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoGreen)
 		}
+		equity := ledger.Balance + ledger.Portfolio
+		unrealTxt := fmt.Sprintf("+$%.2f", ledger.UnrealizedPL)
+		unrealStyle := lipgloss.NewStyle().Bold(true).Foreground(tokyoYellow)
+		if ledger.UnrealizedPL < 0 {
+			unrealTxt = fmt.Sprintf("-$%.2f", -ledger.UnrealizedPL)
+			unrealStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoRed)
+		}
 		rows = append(rows,
-			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Account Balance:      "), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.Balance))),
-			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Portfolio Value:      "), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.Portfolio))),
-			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Realized Profit/Loss: "), pnlStyle.Render(pnlTxt)),
-			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Open Positions:       "), tokyoVal.Render(fmt.Sprintf("%d", ledger.OpenOrders))),
-			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Session Since:        "), tokyoVal.Render(ledger.SessionStart.Format("15:04:05 MST"))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Total Equity:          "), tokyoVal.Render(fmt.Sprintf("$%.2f", equity))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Account Balance (cash):"), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.Balance))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Portfolio Mark:        "), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.Portfolio))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Session P/L (equity):  "), pnlStyle.Render(pnlTxt)),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Unrealized P/L:        "), unrealStyle.Render(unrealTxt)),
+		)
+		if ledger.FeesPaid != 0 {
+			rows = append(rows,
+				fmt.Sprintf("  %s  %s", tokyoLabel.Render("Fees Paid:             "), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.FeesPaid))),
+			)
+		}
+		rows = append(rows,
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Open Positions / Orders:"), tokyoVal.Render(fmt.Sprintf("%d / %d", ledger.OpenPositions, ledger.OpenOrders))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Session Since:         "), tokyoVal.Render(ledger.SessionStart.Format("15:04:05 MST"))),
 		)
 	} else {
 		rows = append(rows, fmt.Sprintf("  %s", tokyoLabel.Render("Ledger: awaiting first balance poll")))
@@ -284,11 +300,12 @@ func agentRowLabel(label string) string {
 
 // renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): six agent chunks
 // (UNDERWRITER / EXECUTOR / RESEARCHER / COMMUNICATOR / EMBEDDER / MISC)
-// arranged in a grid that fills top-left -> bottom-right, so a short pane
-// still fits all agents in columns instead of stacking 30 rows vertically.
-// Each chunk is a fixed 5-line block streaming chat-style: newest line wraps
-// at the chunk edge and lands at the bottom of the block; older lines scroll
-// off the top. All six chunks are always rendered, in stable order.
+// arranged in a grid that fills top-left -> bottom-right. Each chunk is a
+// fixed 10-line block streaming chat-style: newest line wraps at the chunk
+// edge and lands at the bottom of the block; older lines scroll off the top.
+// All six chunks are always rendered in stable order; when the page is taller
+// than the pane the quietest chunks (no output) collapse first, then the
+// oldest-chunked ones, so the live feed stays readable.
 func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
 	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
@@ -306,47 +323,39 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		inner = 40
 	}
 
-	// Grid: how many agent chunks fit side by side. Each chunk needs at least
-	// ~56 columns (label 14 + text ~38) so a streamed line wraps at most twice
-	// before the 5-line chat window scrolls; on a normal 74-col inner pane that
-	// gives 1 column (6 rows of 5 = a scrollable stack), on wide panes 2.
-	const fixedBlockLines = 5
-	minChunkW := 56
+	// Grid: each 10-line chunk needs ~60 columns; prefer 1 readable column and
+	// allow 2 only on very wide panes.
+	const fixedBlockLines = 10
+	minChunkW := 60
 	cols := inner / minChunkW
 	if cols < 1 {
 		cols = 1
 	}
 	if cols > 2 {
-		cols = 2 // two side-by-side chunks is the readable maximum
+		cols = 2
 	}
-	sep := 1 // one '│' between column chunks
+	sep := 1
 	chunkW := (inner - sep*(cols-1)) / cols
 
-	// Per-chunk label column: must fit the longest agent name ("COMMUNICATOR" =
-	// 14 chars with brackets) so rows are never truncated; text gets the rest.
+	// Label column: must fit "[COMMUNICATOR]" (14 chars with brackets).
 	labelW := 14
-	textW := chunkW - labelW - 3 // label + gap
+	textW := chunkW - labelW - 3
 	if textW < 8 {
 		textW = 8
 	}
 	indent := strings.Repeat(" ", labelW+1)
 
-	// Build each agent's fixed-5-line chunk (chat-style, newest at bottom).
-	// Width discipline: pad PLAIN text before styling, never pad a string that
-	// already contains ANSI escape codes (escape runes != visible columns).
+	// Build each agent's fixed-10-line chunk (chat-style, newest at bottom).
 	type chunk struct {
-		agent string
-		lines []string // exactly fixedBlockLines rows, each exactly chunkW visible cols
+		agent   string
+		lines   []string // exactly fixedBlockLines rows, each exactly chunkW visible cols
+		hasData bool
 	}
 	chunks := make([]chunk, 0, len(fixedAgentRowOrder))
 	for _, agent := range fixedAgentRowOrder {
 		cl := byRow[agent]
-		labelStyled := agentRowLabel(padCell("["+agent+"]", labelW)) // labelW visible, styles added after
+		labelStyled := agentRowLabel(padCell("["+agent+"]", labelW))
 
-		// Chronological stream (oldest -> newest); last 5 wrapped segments are
-		// the sliding window, newest ending on line 5. byRow is already
-		// oldest-first (newest-first input re-bucketed backwards), so iterate
-		// forward.
 		var stream []string
 		for i := 0; i < len(cl); i++ {
 			l := cl[i]
@@ -372,24 +381,51 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		for len(block) < fixedBlockLines {
 			block = append(block, indent+" "+strings.Repeat(" ", textW))
 		}
-		// Every row is now exactly labelW+1+textW = chunkW visible columns.
-		chunks = append(chunks, chunk{agent: agent, lines: block})
+		chunks = append(chunks, chunk{agent: agent, lines: block, hasData: len(stream) > 0})
 	}
 
-	// Stitch chunks into rows filling top-left -> bottom-right.
+	// Stitch, dropping quietest chunks first if the page is taller than the
+	// pane (60 rows with all 6 chunks). The dashboard fallback also trims the
+	// tail, but we do chunk-level collapsing here so the live stream survives.
 	rows := []string{title, pageRow, ""}
-	for r := 0; r < len(chunks); r += cols {
-		group := chunks[r : r+minInt(cols, len(chunks)-r)]
-		for lineIdx := 0; lineIdx < fixedBlockLines; lineIdx++ {
-			parts := make([]string, 0, len(group))
-			for ci := range group {
-				parts = append(parts, group[ci].lines[lineIdx])
+	maxAllowed := heightOf(renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))) + paneHeight
+	renderAll := func(list []chunk) string {
+		out := []string{title, pageRow, ""}
+		for r := 0; r < len(list); r += cols {
+			group := list[r : r+minInt(cols, len(list)-r)]
+			for lineIdx := 0; lineIdx < fixedBlockLines; lineIdx++ {
+				parts := make([]string, 0, len(group))
+				for ci := range group {
+					parts = append(parts, group[ci].lines[lineIdx])
+				}
+				out = append(out, strings.Join(parts, "│"))
 			}
-			rows = append(rows, strings.Join(parts, "│"))
 		}
+		return renderAgentPageBox(boxWidth, strings.Join(out, "\n"))
 	}
 
-	return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
+	full := renderAll(chunks)
+	if paneHeight >= heightOf(full) {
+		return full
+	}
+	// Collapse: drop empty chunks first, then oldest-in-list chunks, until the
+	// live stream fits the pane.
+	for len(chunks) > 1 && heightOf(renderAll(chunks)) > paneHeight {
+		// Prefer dropping a chunk with no data.
+		var idx = -1
+		for i := len(chunks) - 1; i >= 0; i-- {
+			if !chunks[i].hasData {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			idx = len(chunks) - 1
+		}
+		chunks = append(chunks[:idx], chunks[idx+1:]...)
+	}
+	_ = maxAllowed
+	return renderAll(chunks)
 }
 
 // minInt returns the smaller of a and b.

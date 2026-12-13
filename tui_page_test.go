@@ -73,7 +73,8 @@ func TestAgentOutputPageRenders(t *testing.T) {
 	// Feed out of canonical order: EXECUTOR last so bucketing must still put it
 	// in its fixed slot, not wherever it appeared.
 	log.push("[EXECUTOR] edge found KXT-2 -> placing")
-	out := stripAnsi(renderAgentOutputPage(120, 40, log.snapshotPerAgent(6)))
+	// Tall pane: all six 10-line chunks render.
+	out := stripAnsi(renderAgentOutputPage(120, 120, log.snapshotPerAgent(6)))
 	for _, want := range []string{"LIVE AGENT OUTPUT", "[UNDERWRITER]", "[EXECUTOR]", "[RESEARCHER]", "[COMMUNICATOR]", "[EMBEDDER]", "[MISC]", "PAGE 2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("agent page missing %q", want)
@@ -93,6 +94,14 @@ func TestAgentOutputPageRenders(t *testing.T) {
 	riClone := strings.Index(out[ri:], "GEMINI")
 	if riClone < 0 {
 		t.Errorf("RESEARCHER chunk should stream GEMINI-RAW content")
+	}
+	// Short pane: quiet (empty) chunks collapse so the live ones fit.
+	short := stripAnsi(renderAgentOutputPage(120, 25, log.snapshotPerAgent(6)))
+	if strings.Contains(short, "[MISC]") && !strings.Contains(short, "[UNDERWRITER]") {
+		t.Errorf("short pane should collapse quiet chunks but keep live ones")
+	}
+	if !strings.Contains(short, "[UNDERWRITER]") {
+		t.Errorf("short pane collapsed a live chunk:\n%s", short)
 	}
 }
 
@@ -124,21 +133,20 @@ func TestAgentColumnFor(t *testing.T) {
 }
 
 // TestAgentWrapAndTruncate: long lines wrap at the chunk edge and each agent's
-// fixed 5-line block keeps the newest content (chat-style, oldest scrolled).
+// fixed 10-line block keeps the newest content (chat-style, oldest scrolled).
 // Markers sit at the END of each line so they land in the line's last wrap
-// segment (segments at the start of a long line scroll out of the 5-row
-// window, which is the expected chat behavior).
+// segment (segments at the start of a long line scroll out of the window).
 func TestAgentWrapAndTruncate(t *testing.T) {
-	log := &agentRing{max: 50}
-	for i := 0; i < 8; i++ {
+	log := &agentRing{max: 60}
+	for i := 0; i < 14; i++ {
 		log.push("[EXECUTOR] KXTVERYLONGTICKER-26DEC13-T999999 skipX trailing context 0123456789012345678901234567890123456789 END" + itoa(i))
 	}
-	out := stripAnsi(renderAgentOutputPage(100, 26, log.snapshotPerAgent(6)))
-	if !strings.Contains(out, "END7") {
-		t.Errorf("newest executor line missing: END7 not in output")
+	out := stripAnsi(renderAgentOutputPage(200, 200, log.snapshotPerAgent(6)))
+	if !strings.Contains(out, "END13") {
+		t.Errorf("newest executor line missing: END13 not in output")
 	}
-	if strings.Contains(out, "END0") || strings.Contains(out, "END1") {
-		t.Errorf("oldest executor lines should have scrolled out of the 5-line window")
+	if strings.Contains(out, "END0 ") || strings.Contains(out, "\nEND1 ") || strings.Contains(out, "END1\n") {
+		t.Errorf("oldest executor lines should have scrolled out of the 10-line window")
 	}
 }
 

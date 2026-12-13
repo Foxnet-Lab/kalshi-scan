@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -139,6 +140,64 @@ func (c *Client) GetBalance() (*BalanceInfo, error) {
 		return nil, fmt.Errorf("unmarshal balance: %w", err)
 	}
 	return &b, nil
+}
+
+// PositionSummary rolls up the exchange's own per-position accounting into the
+// numbers the ledger needs for honest mark-to-market math.
+type PositionSummary struct {
+	OpenCount     int     `json:"-"`
+	CurrentValue  float64 `json:"-"` // sum of event_exposure_dollars (live mark)
+	TotalCost     float64 `json:"-"` // sum of total_cost_dollars
+	RealizedPnl   float64 `json:"-"` // exchange-reported realized P/L
+	FeesPaid      float64 `json:"-"` // exchange-reported fees
+	UnrealizedPnl float64 `json:"-"` // CurrentValue - TotalCost
+}
+
+// GetPortfolio returns live position accounting from /portfolio/positions plus
+// the current balance. Position-level marks let the ledger separate real P/L
+// (equity delta, NOT cash delta) from capital rotation.
+func (c *Client) GetPortfolio() (*BalanceInfo, *PositionSummary, error) {
+	bal, err := c.GetBalance()
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err := c.authedGet("/portfolio/positions", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var pr struct {
+		Positions []struct {
+			EventTicker   string `json:"event_ticker"`
+			EventExposure string `json:"event_exposure_dollars"`
+			RealizedPnl   string `json:"realized_pnl_dollars"`
+			TotalCost     string `json:"total_cost_dollars"`
+			FeesPaid      string `json:"fees_paid_dollars"`
+		} `json:"event_positions"`
+	}
+	if err := json.Unmarshal(body, &pr); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal positions: %w", err)
+	}
+	sum := &PositionSummary{}
+	for _, p := range pr.Positions {
+		sum.OpenCount++
+		sum.CurrentValue += numOr0(p.EventExposure)
+		sum.TotalCost += numOr0(p.TotalCost)
+		sum.RealizedPnl += numOr0(p.RealizedPnl)
+		sum.FeesPaid += numOr0(p.FeesPaid)
+	}
+	sum.UnrealizedPnl = sum.CurrentValue - sum.TotalCost
+	return bal, sum, nil
+}
+
+// numOr0 parses a fixed-point dollar string ("1.480000") safely.
+func numOr0(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f
+	}
+	return 0
 }
 
 func (c *Client) PlaceOrder(req OrderRequest) (*OrderResponse, error) {

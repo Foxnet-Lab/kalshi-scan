@@ -129,12 +129,15 @@ func ledgerPoller(ctx context.Context, space *AgentSpace, client *Client, interv
 	tk := time.NewTicker(interval)
 	defer tk.Stop()
 	refresh := func() {
-		bal, err := client.GetBalance()
+		// Poll the exchange's own position accounting so the ledger separates
+		// honest equity P/L from unrealized marks and fees (the cash balance
+		// alone mislabels buying contracts as a loss).
+		bal, pos, err := client.GetPortfolio()
 		if err != nil {
 			return
 		}
 		open := len(space.GetActiveOrders())
-		space.UpdateLedger(bal.BalanceDollars, bal.PortfolioValue, open)
+		space.UpdateLedgerFull(bal.BalanceDollars, bal.PortfolioValue, open, pos)
 	}
 	refresh()
 	for {
