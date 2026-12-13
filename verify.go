@@ -58,7 +58,18 @@ type VerifyResult struct {
 }
 
 // scoreQuestion asks Gemini Decision 1 for a 0..1 score via the Decisions API.
+// When OPENROUTER_API_KEY is set, the call routes through OpenRouter's
+// /api/alpha/decisions (BYOK, single robust connection); otherwise it uses the
+// direct Gemini Decisions REST endpoint. On a hard OpenRouter failure the
+// caller may retry against the direct endpoint.
 func scoreQuestion(ctx context.Context, client *http.Client, model string, question string, input string, instructions string) (*VerifyResult, error) {
+	if orEnabled() {
+		if res, err := scoreQuestionOR(ctx, client, question, input, instructions); err == nil {
+			return res, nil
+		} else {
+			fmt.Fprintf(os.Stderr, "openrouter decisions unavailable (%v); falling back to direct Gemini\n", err)
+		}
+	}
 	req := decisionRequest{
 		Model: "models/" + model,
 		Input: input,

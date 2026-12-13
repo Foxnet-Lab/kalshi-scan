@@ -91,8 +91,14 @@ func genText(ctx context.Context, client *genai.Client, model, prompt string, pr
 	return b.String(), nil
 }
 
-// embedText embeds a string and returns the vector dimension.
+// embedText embeds a string and returns the vector dimension. When
+// OPENROUTER_API_KEY is set, the embedding routes through OpenRouter
+// /api/v1/embeddings (google/gemini-embedding-2); otherwise it uses the genai
+// SDK directly against Gemini.
 func embedText(ctx context.Context, client *genai.Client, input string) (int, error) {
+	if orEnabled() {
+		return embedTextOR(ctx, orHTTPClient(), input)
+	}
 	dim := int32(3072)
 	cfg := &genai.EmbedContentConfig{OutputDimensionality: &dim}
 	resp, err := client.Models.EmbedContent(ctx, "gemini-embedding-2", genai.Text(input), cfg)
