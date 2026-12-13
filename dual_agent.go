@@ -11,42 +11,43 @@ import (
 
 // dualAgentOpts carries dual-agent mode configuration from main.
 type dualAgentOpts struct {
-	baseURL          string
-	keyID            string
-	keyPath          string
-	dryRun           bool
-	duration         time.Duration
-	spaceFile        string
-	targetFile       string
-	schemaTargets    string
-	maxOrderSize     float64
-	minEdge          float64
-	maxDailyLoss     float64
-	maxResting       int
-	killAfterLosses  int
-	geminiKey        string
-	geminiPoll       time.Duration
-	geminiGrounding  bool
-	geminiVerbose    bool
-	geminiVerLvl     float64
-	openrouterKey    string
-	orResearcher     string
-	orCommunicator   string
-	orFreeBackup     bool
-	maxContractsPer  float64
-	posCapScale      float64
-	underwriterOn    bool
-	settleAlarmEvery time.Duration
-	wsBooks          bool
-	tui              bool
-	tuiTick          time.Duration
-	vectorInfer      bool
-	vectorStore      string
-	vectorK          int
-	vectorMinEdge    float64
-	vectorIndex      string
-	vectorCapacity   int
-	vectorEFSearch   int
+	baseURL           string
+	keyID             string
+	keyPath           string
+	dryRun            bool
+	duration          time.Duration
+	spaceFile         string
+	targetFile        string
+	schemaTargets     string
+	maxOrderSize      float64
+	minEdge           float64
+	maxDailyLoss      float64
+	maxResting        int
+	killAfterLosses   int
+	geminiKey         string
+	geminiPoll        time.Duration
+	geminiGrounding   bool
+	geminiVerbose     bool
+	geminiVerLvl      float64
+	openrouterKey     string
+	orResearcher      string
+	orCommunicator    string
+	orFreeBackup      bool
+	maxContractsPer   float64
+	posCapScale       float64
+	underwriterOn     bool
+	settleAlarmEvery  time.Duration
+	deepResearcherOff bool
+	wsBooks           bool
+	tui               bool
+	tuiTick           time.Duration
+	vectorInfer       bool
+	vectorStore       string
+	vectorK           int
+	vectorMinEdge     float64
+	vectorIndex       string
+	vectorCapacity    int
+	vectorEFSearch    int
 }
 
 // loadTargets reads target markets from a JSON file if provided, or from a
@@ -470,6 +471,15 @@ func runDualAgentMode(o dualAgentOpts) {
 	// TUI heartbeat renders the cached snapshot). Frequent polling trips the API
 	// rate limit; the balance only moves on fills/settlements.
 	go ledgerPoller(ctx, space, client, 15*time.Second)
+
+	// Deep researcher: injects external domain context (sports injuries,
+	// scores, weather, FX, race headlines) for every active book series into
+	// the shared space, where the Gemini researcher's prompt builder consumes
+	// it. Runs continuously, cached + rate-limited.
+	if !o.deepResearcherOff {
+		go NewDeepResearcher(space).Run(ctx)
+		fmt.Fprintln(os.Stderr, "[DEEP-RESEARCH] external context injector active (injuries/scores/weather/races per series)")
+	}
 
 	if o.vectorInfer {
 		var store VectorStore

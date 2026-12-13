@@ -385,6 +385,18 @@ func (s *AgentSpace) UpdateBook(book BookSnapshot) {
 	})
 }
 
+// BookSeries returns the distinct series of all cached books, used by the deep
+// researcher to discover which markets to enrich even before signals exist.
+func (s *AgentSpace) BookSeries() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]bool, len(s.books))
+	for t := range s.books {
+		out[seriesOf(t)] = true
+	}
+	return out
+}
+
 // GetBook retrieves the current cached book snapshot for a ticker.
 func (s *AgentSpace) GetBook(ticker string) (BookSnapshot, bool) {
 	s.mu.RLock()
