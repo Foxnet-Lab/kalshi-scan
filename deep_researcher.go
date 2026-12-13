@@ -148,6 +148,10 @@ func (d *DeepResearcher) refresh(ctx context.Context, tm *TargetMarket) deepSeri
 	default:
 		c.summary = d.genericContext(ctx, tm.Series)
 	}
+	// Every series also gets the no-key global environment layer (space,
+	// earth, time, weather at reference metro) so markets anywhere see the
+	// live world state without any API key.
+	c.summary = append(c.summary, d.globalEnvironment(ctx)...)
 	c.at = time.Now()
 	d.mu.Lock()
 	d.cache[tm.Series] = c
@@ -194,7 +198,7 @@ func (d *DeepResearcher) classify(series, category string) string {
 	if strings.Contains(up, "TENNIS") || strings.Contains(up, "ATP") || strings.Contains(up, "WTA") {
 		return "tennis"
 	}
-	if strings.Contains(up, "SOCCER") || strings.Contains(up, "EPL") || strings.Contains(up, "LIGA") || strings.Contains(up, "SERIE") || strings.Contains(up, "BUNDES") || strings.Contains(up, "UCL") {
+	if strings.Contains(up, "SOCCER") || strings.Contains(up, "EPL") || strings.Contains(up, "LIGA") || strings.Contains(up, "SERIE") || strings.Contains(up, "BUNDES") {
 		return "soccer"
 	}
 	if strings.Contains(up, "PRES") || strings.Contains(up, "SENATE") || strings.Contains(up, "GOVERNOR") || strings.Contains(up, "POLIT") || strings.Contains(up, "VOTE") || strings.Contains(up, "STATE5") {
@@ -202,6 +206,19 @@ func (d *DeepResearcher) classify(series, category string) string {
 	}
 	if strings.Contains(up, "CPI") || strings.Contains(up, "GDP") || strings.Contains(up, "RATE") || strings.Contains(up, "FED") || strings.Contains(up, "UNEMP") || strings.Contains(up, "MARKET") || strings.HasPrefix(up, "KXECON") {
 		return "econ"
+	}
+	// Earth / space / hazards from the keyless public catalog.
+	if strings.HasPrefix(up, "KXEQ") || strings.Contains(up, "QUAKE") || strings.Contains(up, "EARTHQUAKE") || strings.Contains(up, "MAG") || strings.Contains(up, "SEISMIC") {
+		return "quake"
+	}
+	if strings.Contains(up, "FIRE") || strings.Contains(up, "WILDFIRE") || strings.Contains(up, "BURN") {
+		return "fire"
+	}
+	if strings.Contains(up, "ISS") || strings.Contains(up, "ASTRONAUT") || strings.Contains(up, "SPACEWALK") || strings.Contains(up, "LAUNCH") {
+		return "space"
+	}
+	if strings.Contains(up, "TIDE") || strings.Contains(up, "WAVE") || strings.Contains(up, "SURF") || strings.Contains(up, "HURRICANE") || strings.Contains(up, "STORM") {
+		return "ocean"
 	}
 	if strings.Contains(up, "WEATHER") || strings.Contains(up, "TEMP") || strings.Contains(up, "RAIN") || strings.Contains(up, "SNOW") || strings.Contains(up, "WIND") || strings.Contains(up, "HIGH") || strings.Contains(up, "LOW") {
 		return "weather"
@@ -429,6 +446,135 @@ func (d *DeepResearcher) genericContext(ctx context.Context, series string) []st
 	// For unknown markets, surface whatever the series name implies (team /
 	// trophy / company) and let the book plus rules be the source of truth.
 	return []string{fmt.Sprintf("series %s: no specialized feed; using book + market rules", series)}
+}
+
+// ---------- no-key global environment layer ----------
+//
+// These come from public APIs that need NO key (same set aiope-gateway
+// exposes). Each is optional: if the fetch fails we simply note it and move
+// on, so a flaky upstream never blocks research. Fetched once per series
+// refresh and shared into every market's prompt.
+
+// globalEnvironment returns a compact strip of the live world state from
+// keyless public APIs, used to enrich every series context.
+func (d *DeepResearcher) globalEnvironment(ctx context.Context) []string {
+	var out []string
+
+	// ISS position (open-notify, no key)
+	var iss struct {
+		IssPosition struct {
+			Latitude  string `json:"latitude"`
+			Longitude string `json:"longitude"`
+		} `json:"iss_position"`
+	}
+	if err := d.getJSON(ctx, "http://api.open-notify.org/iss-now.json", &iss); err == nil {
+		out = append(out, fmt.Sprintf("ISS at lat %s lon %s", iss.IssPosition.Latitude, iss.IssPosition.Longitude))
+	}
+
+	// Astronauts in orbit (open-notify, no key)
+	var ast struct {
+		Number int `json:"number"`
+	}
+	if err := d.getJSON(ctx, "http://api.open-notify.org/astros.json", &ast); err == nil {
+		out = append(out, fmt.Sprintf("humans in space: %d", ast.Number))
+	}
+
+	// Recent significant earthquakes (USGS, no key) — features[].properties
+	var eq struct {
+		Count    int `json:"count"`
+		Features []struct {
+			Properties struct {
+				Mag   float64 `json:"mag"`
+				Place string  `json:"place"`
+				Time  int64   `json:"time"`
+			} `json:"properties"`
+		} `json:"features"`
+	}
+	eqURL := "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/significant_week.geojson"
+	if err := d.getJSON(ctx, eqURL, &eq); err == nil {
+		for i, q := range eq.Features {
+			if i >= 3 {
+				break
+			}
+			out = append(out, fmt.Sprintf("EQ M%.1f %v", q.Properties.Mag, strings.TrimSpace(q.Properties.Place)))
+		}
+	}
+
+	// Active wildfire events (NASA EONET, no key)
+	var fire struct {
+		Events []struct {
+			Title string `json:"title"`
+		} `json:"events"`
+	}
+	if err := d.getJSON(ctx, "https://eonet.gsfc.nasa.gov/api/v3/events?category=wildfires&limit=5", &fire); err == nil {
+		for i, ev := range fire.Events {
+			if i >= 3 {
+				break
+			}
+			out = append(out, "FIRE "+ev.Title)
+		}
+	}
+
+	// Sunrise/sunset at a reference point (json.sunrise-sunset, no key)
+	var sun struct {
+		Results struct {
+			Sunrise string `json:"sunrise"`
+			Sunset  string `json:"sunset"`
+		} `json:"results"`
+	}
+	if err := d.getJSON(ctx, "https://api.sunrise-sunset.org/json?lat=38.9&lng=-77.03&formatted=0", &sun); err == nil {
+		out = append(out, fmt.Sprintf("DC sunrise %s sunset %s", shortISO(sun.Results.Sunrise), shortISO(sun.Results.Sunset)))
+	}
+
+	// Whole-sky solar / weather at a reference metro (Open-Meteo, no key)
+	var w struct {
+		Current struct {
+			Temp    float64 `json:"temperature_2m"`
+			Wind    float64 `json:"wind_speed_10m"`
+			Precip  float64 `json:"precipitation"`
+			Weather int     `json:"weather_code"`
+		} `json:"current"`
+	}
+	if err := d.getJSON(ctx, "https://api.open-meteo.com/v1/forecast?latitude=38.9&longitude=-77.03&current=temperature_2m,precipitation,weather_code,wind_speed_10m&temperature_unit=fahrenheit", &w); err == nil {
+		out = append(out, fmt.Sprintf("DC metro: %.1fF wind %.0fmph precip %.2fmm code %d",
+			w.Current.Temp, w.Current.Wind, w.Current.Precip, w.Current.Weather))
+	}
+
+	// US-national NOAA alert headline count (weather.gov API, no key)
+	var al struct {
+		Features []struct {
+			Props struct {
+				Event string `json:"event"`
+				Area  string `json:"areaDesc"`
+			} `json:"properties"`
+		} `json:"features"`
+	}
+	if err := d.getJSON(ctx, "https://api.weather.gov/alerts/active?area=DC,MD,VA", &al); err == nil {
+		types := map[string]bool{}
+		for _, f := range al.Features {
+			if f.Props.Event != "" {
+				types[f.Props.Event] = true
+			}
+		}
+		if len(types) > 0 {
+			parts := make([]string, 0, len(types))
+			for k := range types {
+				parts = append(parts, k)
+			}
+			sort.Strings(parts)
+			out = append(out, fmt.Sprintf("NWS alerts DC/MD/VA: %d (%s)", len(al.Features), strings.Join(parts, ", ")))
+		}
+	}
+
+	return out
+}
+
+// shortISO trims an RFC3339 timestamp to HH:MM UTC for the sunrise line.
+func shortISO(ts string) string {
+	if len(ts) < 19 {
+		return ts
+	}
+	return ts[11:16] + "Z"
 }
 
 // getJSON performs a no-key GET with a small timeout.

@@ -31,6 +31,11 @@ func TestDeepClassify(t *testing.T) {
 		{"KXSENATENYD", "book", "politics"},
 		{"KXCPI", "book", "econ"},
 		{"KXNYWEATHER", "book", "weather"},
+		{"KXEQSOUTHERNCA", "book", "quake"},
+		{"KXCAWILDFIRES", "book", "fire"},
+		{"KXISS_LAUNCH", "book", "space"},
+		{"KXFLORIDATIDE", "book", "ocean"},
+		{"KXEUCLIMATE", "book", "generic"}, // UCL substring must not misclassify as soccer
 		{"KXUNKNOWNXYZ", "", "generic"},
 	}
 	for _, c := range cases {
