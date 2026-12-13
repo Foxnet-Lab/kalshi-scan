@@ -61,16 +61,16 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 	Ticker string
 	S      EnrichedSignal
 }, tail []AgentEvent) string {
-	title := tokyoHeader.Render("⚡ KALSHI HFT ENGINE [TOKYO NIGHT] ⚡")
+	title := tokyoHeader.Render("KALSHI HIGH-FREQUENCY TRADING ENGINE")
 
 	rows := []string{
 		title,
 		"",
 		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:               "), tokyoVal.Render(uptime)),
 		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:      "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity (P/P/F):      "), tokyoVal.Render(fmt.Sprintf("%d / %d / %d", placed, pulled, filled))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database (Rec/Brier): "), tokyoVal.Render(fmt.Sprintf("%d / %.4f (%d held)", storeCount, brier, held))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders (R/C/F):      "), tokyoVal.Render(fmt.Sprintf("%d / %d / %d", resting, cxl, filledOrders))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity:              "), tokyoVal.Render(fmt.Sprintf("%d Placed / %d Pulled / %d Filled", placed, pulled, filled))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database:             "), tokyoVal.Render(fmt.Sprintf("%d Records / %.4f Brier (%d held)", storeCount, brier, held))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders:              "), tokyoVal.Render(fmt.Sprintf("%d Resting / %d Cancelled / %d Filled", resting, cxl, filledOrders))),
 	}
 
 	if len(topSigs) > 0 {
@@ -81,7 +81,7 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 			if s.Action != ActionActive {
 				badge = tokyoInactive.Render(string(s.Action))
 			}
-			line := fmt.Sprintf("  %-26s p=%4.2f conf=%4.2f %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
+			line := fmt.Sprintf("  %-26s Probability=%.2f Confidence=%.2f %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
 			rows = append(rows, line)
 		}
 	}
