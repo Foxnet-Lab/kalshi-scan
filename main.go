@@ -435,6 +435,10 @@ func main() {
 	geminiVerLvl := flag.Float64("gemini-verifier-level", 0.7, "Gemini Decision-1 agreement magnitude: |verifier_level-2| must be >= this for ACTIVE (0.7 default; lower = more trades, higher = stricter)")
 	wsBooks := flag.Bool("ws-books", true, "dual-agent: stream live orderbooks over WebSocket instead of REST polling")
 	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
+	maxContractsPer := flag.Float64("max-contracts-per-market", 3, "executor: hard cap on total contracts held per ticker (concentration guard)")
+	posCapScale := flag.Float64("pos-cap-scale", 1.0, "executor: operator override multiplier on --max-contracts-per-market, reweighed when risk/cost reassessed (e.g. 2.0 doubles the per-market cap)")
+	underwriterOn := flag.Bool("underwriter", false, "enable the bookie/underwriter agent (OpenRouter free router primary, BYOK fallback) to size/vet each bet")
+	settleAlarmEvery := flag.Duration("settle-alarm", 0, "log settlements for held tickers on this interval (e.g. 30s); 0 = off")
 	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")
 	maxDailyLoss := flag.Float64("max-daily-loss", 25.0, "executor: stop trading for the day after this much potential loss exposure (USD)")
 	maxRestingOrders := flag.Int("max-resting-orders", 20, "executor: hard cap on concurrently resting orders")
@@ -514,38 +518,42 @@ func main() {
 	// Dual-agent prototype mode: research agent + execution agent over a shared AgentSpace.
 	if *dualAgentMode {
 		runDualAgentMode(dualAgentOpts{
-			baseURL:         *baseURL,
-			keyID:           *keyID,
-			keyPath:         *keyPath,
-			dryRun:          *agentDryRun,
-			duration:        *agentDuration,
-			spaceFile:       *agentSpaceFile,
-			tui:             *tuiEnabled,
-			tuiTick:         *tuiTick,
-			targetFile:      *tickersFlag,
-			schemaTargets:   *schemaTargets,
-			maxOrderSize:    *maxOrderSize,
-			minEdge:         *execMinEdge,
-			maxDailyLoss:    *maxDailyLoss,
-			maxResting:      *maxRestingOrders,
-			killAfterLosses: *killAfterLosses,
-			geminiKey:       *geminiKey,
-			geminiPoll:      *geminiPoll,
-			geminiGrounding: *geminiGrounding,
-			geminiVerbose:   *geminiVerbose,
-			geminiVerLvl:    *geminiVerLvl,
-			openrouterKey:   *openrouterKey,
-			orResearcher:    *orResearcherModel,
-			orCommunicator:  *orCommunicatorModel,
-			orFreeBackup:    *orFreeBackup,
-			wsBooks:         *wsBooks,
-			vectorInfer:     *vectorInfer,
-			vectorStore:     *vectorStore,
-			vectorK:         *vectorK,
-			vectorMinEdge:   *vectorMinEdge,
-			vectorIndex:     *vectorIndex,
-			vectorCapacity:  *vectorCapacity,
-			vectorEFSearch:  *vectorEFSearch,
+			baseURL:          *baseURL,
+			keyID:            *keyID,
+			keyPath:          *keyPath,
+			dryRun:           *agentDryRun,
+			duration:         *agentDuration,
+			spaceFile:        *agentSpaceFile,
+			tui:              *tuiEnabled,
+			tuiTick:          *tuiTick,
+			targetFile:       *tickersFlag,
+			schemaTargets:    *schemaTargets,
+			maxOrderSize:     *maxOrderSize,
+			minEdge:          *execMinEdge,
+			maxDailyLoss:     *maxDailyLoss,
+			maxResting:       *maxRestingOrders,
+			killAfterLosses:  *killAfterLosses,
+			maxContractsPer:  *maxContractsPer,
+			posCapScale:      *posCapScale,
+			underwriterOn:    *underwriterOn,
+			settleAlarmEvery: *settleAlarmEvery,
+			geminiKey:        *geminiKey,
+			geminiPoll:       *geminiPoll,
+			geminiGrounding:  *geminiGrounding,
+			geminiVerbose:    *geminiVerbose,
+			geminiVerLvl:     *geminiVerLvl,
+			openrouterKey:    *openrouterKey,
+			orResearcher:     *orResearcherModel,
+			orCommunicator:   *orCommunicatorModel,
+			orFreeBackup:     *orFreeBackup,
+			wsBooks:          *wsBooks,
+			vectorInfer:      *vectorInfer,
+			vectorStore:      *vectorStore,
+			vectorK:          *vectorK,
+			vectorMinEdge:    *vectorMinEdge,
+			vectorIndex:      *vectorIndex,
+			vectorCapacity:   *vectorCapacity,
+			vectorEFSearch:   *vectorEFSearch,
 		})
 		return
 	}

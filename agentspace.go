@@ -398,6 +398,22 @@ func (s *AgentSpace) GetActiveOrdersForTicker(ticker string) []*ManagedOrder {
 	return out
 }
 
+// GetHeldContracts returns the number of contracts actually filled (owned) on
+// a ticker across all filled orders. Used by the executor's per-market
+// position cap so it never over-concentrates on one thesis.
+func (s *AgentSpace) GetHeldContracts(ticker string) float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var held float64
+	for _, o := range s.orders {
+		if o.Ticker != ticker || o.Status != "FILLED" {
+			continue
+		}
+		held += o.FillCount
+	}
+	return held
+}
+
 // Subscribe returns an event channel delivering real-time agent updates.
 func (s *AgentSpace) Subscribe(bufSize int) chan AgentEvent {
 	s.mu.Lock()

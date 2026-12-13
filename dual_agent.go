@@ -11,38 +11,42 @@ import (
 
 // dualAgentOpts carries dual-agent mode configuration from main.
 type dualAgentOpts struct {
-	baseURL         string
-	keyID           string
-	keyPath         string
-	dryRun          bool
-	duration        time.Duration
-	spaceFile       string
-	targetFile      string
-	schemaTargets   string
-	maxOrderSize    float64
-	minEdge         float64
-	maxDailyLoss    float64
-	maxResting      int
-	killAfterLosses int
-	geminiKey       string
-	geminiPoll      time.Duration
-	geminiGrounding bool
-	geminiVerbose   bool
-	geminiVerLvl    float64
-	openrouterKey   string
-	orResearcher    string
-	orCommunicator  string
-	orFreeBackup    bool
-	wsBooks         bool
-	tui             bool
-	tuiTick         time.Duration
-	vectorInfer     bool
-	vectorStore     string
-	vectorK         int
-	vectorMinEdge   float64
-	vectorIndex     string
-	vectorCapacity  int
-	vectorEFSearch  int
+	baseURL          string
+	keyID            string
+	keyPath          string
+	dryRun           bool
+	duration         time.Duration
+	spaceFile        string
+	targetFile       string
+	schemaTargets    string
+	maxOrderSize     float64
+	minEdge          float64
+	maxDailyLoss     float64
+	maxResting       int
+	killAfterLosses  int
+	geminiKey        string
+	geminiPoll       time.Duration
+	geminiGrounding  bool
+	geminiVerbose    bool
+	geminiVerLvl     float64
+	openrouterKey    string
+	orResearcher     string
+	orCommunicator   string
+	orFreeBackup     bool
+	maxContractsPer  float64
+	posCapScale      float64
+	underwriterOn    bool
+	settleAlarmEvery time.Duration
+	wsBooks          bool
+	tui              bool
+	tuiTick          time.Duration
+	vectorInfer      bool
+	vectorStore      string
+	vectorK          int
+	vectorMinEdge    float64
+	vectorIndex      string
+	vectorCapacity   int
+	vectorEFSearch   int
 }
 
 // loadTargets reads target markets from a JSON file if provided, or from a
@@ -295,6 +299,27 @@ func runDualAgentMode(o dualAgentOpts) {
 	}
 	if o.killAfterLosses > 0 {
 		executor.killAfterLosses = o.killAfterLosses
+	}
+	// Per-market concentration cap + operator scale override.
+	executor.SetPositionCap(o.maxContractsPer, o.posCapScale)
+	// Bookie/underwriter agent: free model router first, paid BYOK fallback.
+	// It can only tighten below the static cap.
+	if o.underwriterOn && o.openrouterKey != "" {
+		uw := NewUnderwriterAgent(
+			newOpenRouterClient(o.openrouterKey),
+			orCommunicatorModelDefault+freeSuffix,
+			orCommunicatorModelDefault,
+			o.geminiVerbose,
+		)
+		executor.SetUnderwriter(uw)
+		fmt.Fprintln(os.Stderr, "[UNDERWRITER] bookie agent attached (free router primary, paid BYOK fallback)")
+	} else if o.underwriterOn {
+		fmt.Fprintln(os.Stderr, "[UNDERWRITER] --underwriter requires --openrouter-key; using static caps only")
+	}
+	// Settlement alarm: poll /portfolio/settlements on an interval and log any
+	// ticker we hold that resolves, so live outcomes are never missed.
+	if o.settleAlarmEvery > 0 {
+		go settleAlarmLoop(space, client, o.settleAlarmEvery)
 	}
 
 	researcher := NewResearchAgent(space, client, 2*time.Second)

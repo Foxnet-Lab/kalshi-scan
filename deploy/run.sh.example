@@ -12,6 +12,10 @@ DURATION="${DURATION:-0}"
 LOG="${LOG:-$HOME/.kalshi/logs/engine.log}"
 GEMINI_KEY="${GEMINI_API_KEY:-}"
 OR_KEY="${OPENROUTER_API_KEY:-}"
+MAX_CONTRACTS_PER_MARKET="${MAX_CONTRACTS_PER_MARKET:-3}"
+POS_CAP_SCALE="${POS_CAP_SCALE:-1.0}"
+UNDERWRITER="${UNDERWRITER:-0}"
+SETTLE_ALARM="${SETTLE_ALARM:-30s}"
 GEMINI_POLL="${GEMINI_POLL:-15s}"
 GEMINI_GROUNDING="${GEMINI_GROUNDING:-1}"
 
@@ -73,5 +77,8 @@ exec "$BIN" \
   --max-daily-loss 10 \
   --max-resting-orders 20 \
   --kill-after-losses 10 \
+  --max-contracts-per-market "$MAX_CONTRACTS_PER_MARKET" \
+  --pos-cap-scale "$POS_CAP_SCALE" \
+  --settle-alarm "$SETTLE_ALARM" \
   "${EXTRA_ARGS[@]}" \
   2>>"$LOG"

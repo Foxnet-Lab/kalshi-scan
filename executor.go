@@ -39,9 +39,17 @@ type ExecutionAgent struct {
 	lastBalance       *BalanceInfo
 	verified          map[string]bool
 	unverified        map[string]bool
-	throtMu           sync.Mutex
-	throt             map[string]time.Time
-	i                 int // poll counter for heartbeat
+
+	// Per-market concentration cap: never own more than this many contracts on
+	// one ticker, and an operator override (posCapScale) to reweigh it live
+	// once risk/cost are reassessed (e.g. account growth).
+	maxContractsPerMarket float64
+	posCapScale           float64
+	underwriter           Underwriter // bookie agent; nil = static caps only
+
+	throtMu sync.Mutex
+	throt   map[string]time.Time
+	i       int // poll counter for heartbeat
 }
 
 // NewExecutionAgent creates an orderbook parser and betting executor.
@@ -59,10 +67,35 @@ func NewExecutionAgent(space *AgentSpace, client *Client, dryRun bool) *Executio
 		dayStart:         time.Now().UTC(),
 		maxRestingOrders: 20,
 		killAfterLosses:  10,
-		verified:         make(map[string]bool),
-		unverified:       make(map[string]bool),
-		throt:            make(map[string]time.Time),
+		// Conservative per-market concentration: default 3 contracts per
+		// ticker, scale override 1.0. The underwriter (bookie), when attached,
+		// can only tighten this — never widen it past the static cap.
+		maxContractsPerMarket: 3,
+		posCapScale:           1.0,
+		verified:              make(map[string]bool),
+		unverified:            make(map[string]bool),
+		throt:                 make(map[string]time.Time),
 	}
+}
+
+// SetUnderwriter attaches the bookie agent. The underwriter's job is to cap
+// size/price/edge per bet; it can only tighten below the static cap.
+func (ea *ExecutionAgent) SetUnderwriter(u Underwriter) { ea.underwriter = u }
+
+// SetPositionCap configures the per-market concentration cap and its operator
+// scale override (reweighed after risk/cost reassessment).
+func (ea *ExecutionAgent) SetPositionCap(maxContracts, scale float64) {
+	if maxContracts > 0 {
+		ea.maxContractsPerMarket = maxContracts
+	}
+	if scale > 0 {
+		ea.posCapScale = scale
+	}
+}
+
+// effectivePosCap returns the scaled per-market contract cap.
+func (ea *ExecutionAgent) effectivePosCap() float64 {
+	return ea.maxContractsPerMarket * ea.posCapScale
 }
 
 // Run executes the continuous market listening and order management loop.
@@ -244,6 +277,15 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 		return
 	}
 
+	// Per-market concentration cap: never own more than the scaled cap on one
+	// ticker. This is the fix for the NOAKAMARA stack (12x on one thesis).
+	held := ea.space.GetHeldContracts(ticker)
+	capn := ea.effectivePosCap()
+	if held >= capn {
+		ea.logThrottled("[EXECUTOR] skip %s: at position cap %.0f/%.0f held\n", ticker, held, capn)
+		return
+	}
+
 	// Fetch current book for this market
 	book, err := ea.fetchBook(ticker)
 	if err != nil {
@@ -251,6 +293,22 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 		return
 	}
 	ea.space.UpdateBook(*book)
+
+	// Underwriter (bookie) gate: the bookie can only tighten below the static
+	// cap. Its plan caps size and can veto price/edge. When no underwriter is
+	// attached the plan fails open (approve, price/edge unlimited, size = cap).
+	plan := UnderwriteVerdict{Approved: true, MaxContracts: capn - held, MaxPrice: 1.0, MinEdgeRequired: 0}
+	if ea.underwriter != nil {
+		if p, err := ea.underwriter.Underwrite(context.Background(), sig, *book); err == nil {
+			plan = p
+		}
+	}
+	if !plan.Approved {
+		ea.logThrottled("[EXECUTOR] skip %s: underwriter declined (%s)\n", ticker, firstN(plan.Reason, 100))
+		return
+	}
+	maxBuy := math.Min(math.Max(plan.MaxContracts, 1), capn-held) // never exceed cap
+	maxBuy = math.Min(maxBuy, ea.maxOrderSize)
 
 	// Evaluate BUY YES edge (net of exchange fee)
 	if sig.TargetSide == "yes" && book.YesAsk != nil {
@@ -260,11 +318,12 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 			// Taker fee on the contract we buy: round up(0.07 * P * (1-P)).
 			fee := feePerContract(marketAsk)
 			net := edge - fee
-			if net >= ea.minEdge {
-				ea.placeOrder(ticker, "bid", "yes", marketAsk, ea.maxOrderSize, sig, net)
+			if net >= ea.minEdge && net >= plan.MinEdgeRequired && marketAsk <= plan.MaxPrice {
+				ea.placeOrder(ticker, "bid", "yes", marketAsk, maxBuy, sig, net)
 				return
 			}
-			fmt.Fprintf(os.Stderr, "[EXECUTOR][FEES] %s YES edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
+			fmt.Fprintf(os.Stderr, "[EXECUTOR][FEES] %s YES edge=%.4f fee=%.4f net=%.4f uw_price=%.3f uw_edge=%.3f -> skip\n",
+				ticker, edge, fee, net, plan.MaxPrice, plan.MinEdgeRequired)
 		}
 	}
 
@@ -278,11 +337,12 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 			yesPriceForNoBuy := 1.0 - marketNoAsk
 			fee := feePerContract(marketNoAsk)
 			net := edge - fee
-			if net >= ea.minEdge {
-				ea.placeOrder(ticker, "ask", "no", yesPriceForNoBuy, ea.maxOrderSize, sig, net)
+			if net >= ea.minEdge && net >= plan.MinEdgeRequired && marketNoAsk <= plan.MaxPrice {
+				ea.placeOrder(ticker, "ask", "no", yesPriceForNoBuy, maxBuy, sig, net)
 				return
 			}
-			fmt.Fprintf(os.Stderr, "[EXECUTOR][FEES] %s NO edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
+			fmt.Fprintf(os.Stderr, "[EXECUTOR][FEES] %s NO edge=%.4f fee=%.4f net=%.4f uw_price=%.3f uw_edge=%.3f -> skip\n",
+				ticker, edge, fee, net, plan.MaxPrice, plan.MinEdgeRequired)
 		}
 	}
 }

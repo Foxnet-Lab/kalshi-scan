@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"time"
 )
 
 // runBalance prints the Kalshi account balance and portfolio value.
@@ -138,4 +139,68 @@ func newAuthedClient(baseURL, keyID, keyPath string) *Client {
 		return nil
 	}
 	return client
+}
+
+// settleAlarmLoop polls /portfolio/settlements every interval and logs any
+// settlement for a ticker we hold filled contracts on, plus all recent ones.
+// It only prints NEW tickers since the alarm started, so a live session never
+// misses an outcome (the Kamara-style resolves).
+func settleAlarmLoop(space *AgentSpace, client *Client, interval time.Duration) {
+	if client == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for {
+		poll := func() {
+			params := url.Values{}
+			params.Set("limit", "200")
+			body, err := client.authedGet("/portfolio/settlements", params)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[SETTLE-ALARM] fetch: %v\n", err)
+				return
+			}
+			var resp struct {
+				Settlements []struct {
+					MarketTicker string  `json:"market_ticker"`
+					Ticker       string  `json:"ticker"`
+					Result       string  `json:"result"`
+					Winner       string  `json:"winner"`
+					Outcome      string  `json:"outcome"`
+					SettledTime  string  `json:"settled_time"`
+					YesCount     float64 `json:"yes_count,string"`
+					NoCount      float64 `json:"no_count,string"`
+					SettleAmount int64   `json:"settled_amount"`
+				} `json:"settlements"`
+			}
+			if err := json.Unmarshal(body, &resp); err != nil {
+				fmt.Fprintf(os.Stderr, "[SETTLE-ALARM] parse: %v\n", err)
+				return
+			}
+			for _, s := range resp.Settlements {
+				tick := s.MarketTicker
+				if tick == "" {
+					tick = s.Ticker
+				}
+				if tick == "" || seen[tick] {
+					continue
+				}
+				outcome := s.Result
+				if outcome == "" {
+					outcome = s.Winner
+				}
+				if outcome == "" {
+					outcome = s.Outcome
+				}
+				seen[tick] = true
+				held := space.GetHeldContracts(tick)
+				flag := ""
+				if held > 0 {
+					flag = fmt.Sprintf(" WE-HELD-%.0f", held)
+				}
+				fmt.Fprintf(os.Stderr, "[SETTLE-ALARM] %s resolved %s amt=%d%s\n", tick, outcome, s.SettleAmount, flag)
+			}
+		}
+		poll()
+		time.Sleep(interval)
+	}
 }
