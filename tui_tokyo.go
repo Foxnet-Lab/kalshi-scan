@@ -134,8 +134,12 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 		if s.Action != ActionActive {
 			badge = tokyoInactive.Render(string(s.Action))
 		}
+		sidePrice := s.FairPriceYES
+		if strings.EqualFold(s.TargetSide, "no") {
+			sidePrice = s.FairPriceNO
+		}
 		rows = append(rows,
-			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Bet:                    "), tokyoVal.Render(fmt.Sprintf("%s @ %.3f", strings.ToUpper(s.TargetSide), s.FairPriceYES))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Bet:                    "), tokyoVal.Render(fmt.Sprintf("%s @ %.3f", strings.ToUpper(s.TargetSide), sidePrice))),
 			fmt.Sprintf("  %s  %s", tokyoLabel.Render("True Probability:       "), tokyoVal.Render(fmt.Sprintf("YES %.3f / NO %.3f  conf %.2f", s.TrueProbYES, s.TrueProbNO, s.Confidence))),
 		)
 		if s.VerifierLevel > 0 {
