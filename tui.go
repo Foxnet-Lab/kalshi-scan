@@ -223,6 +223,25 @@ func (t *TUI) render() {
 		}{keys[i], sig[keys[i]]})
 	}
 
+	// Next close: the tradeable signal whose market expires soonest. This is
+	// the decision that matters most right now — a market with a bet on it
+	// that is about to close. Countdown updates every tick.
+	var nextClose tick
+	for _, k2 := range keys {
+		s := sig[k2]
+		if s.ExpiresAt.IsZero() || !s.ExpiresAt.After(time.Now().UTC()) {
+			continue
+		}
+		if nextClose.ticker == "" || s.ExpiresAt.Before(nextClose.close) {
+			nextClose = tick{ticker: k2, close: s.ExpiresAt, s: s}
+		}
+	}
+	if nextClose.ticker != "" {
+		if b, ok := snap["books"].(map[string]BookSnapshot)[nextClose.ticker]; ok {
+			nextClose.book = b
+		}
+	}
+
 	// Gemini Research panel: every gemini-verified signal with its verifier
 	// trail, most confident first.
 	var geminiSigs []struct {
@@ -254,8 +273,13 @@ func (t *TUI) render() {
 	// (flicker). Start with the panels, then trim the event tail (lowest value)
 	// until the whole dashboard fits.
 	var outFinal string
+	trimNext := false // drop the Next Close panel last (it's the most useful)
 	for {
-		out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger)
+		nc := nextClose
+		if trimNext {
+			nc = tick{}
+		}
+		out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger, nc)
 		cells := heightOf(out)
 		if cells <= h {
 			outFinal = out
@@ -271,6 +295,10 @@ func (t *TUI) render() {
 		}
 		if len(topSigs) > 0 {
 			topSigs = topSigs[:len(topSigs)-1]
+			continue
+		}
+		if !trimNext {
+			trimNext = true
 			continue
 		}
 		outFinal = out // give up gracefully; nothing left to trim

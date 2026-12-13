@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/charmbracelet/lipgloss"
 	"strings"
+	"time"
 )
 
 var (
@@ -57,13 +58,21 @@ var (
 			Padding(0, 1)
 )
 
+// tick carries the next-to-close market for the dashboard's close timer.
+type tick struct {
+	ticker string
+	close  time.Time
+	s      EnrichedSignal
+	book   BookSnapshot
+}
+
 func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int, placed, pulled, filled int, resting, cxl, filledOrders int, storeCount int, brier float64, held int, topSigs []struct {
 	Ticker string
 	S      EnrichedSignal
 }, geminiSigs []struct {
 	Ticker string
 	S      EnrichedSignal
-}, tail []AgentEvent, ledger Ledger) string {
+}, tail []AgentEvent, ledger Ledger, nextClose tick) string {
 	title := tokyoHeader.Render("KALSHI HIGH-FREQUENCY TRADING ENGINE")
 
 	rows := []string{
@@ -100,6 +109,58 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 		)
 	} else {
 		rows = append(rows, fmt.Sprintf("  %s", tokyoLabel.Render("Ledger: awaiting first balance poll")))
+	}
+
+	// Next close: live countdown to the soonest-closing market, its bet info
+	// and its odds. This is the timestamp that matters most.
+	if nextClose.ticker != "" {
+		rows = append(rows, "", tokyoSubHeader.Render("── Next Close ──────────────────────────────────────────"))
+		remaining := time.Until(nextClose.close)
+		ts := nextClose.close.UTC().Format("15:04:05 UTC")
+		remainingStyle := tokyoVal
+		if remaining < 5*time.Minute {
+			remainingStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoRed)
+		} else if remaining < 30*time.Minute {
+			remainingStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoYellow)
+		} else {
+			remainingStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoGreen)
+		}
+		rows = append(rows,
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Market:                 "), tokyoVal.Render(truncStr(nextClose.ticker, 34))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Closes in:              "), remainingStyle.Render(fmt.Sprintf("%s  (at %s)", durClock(remaining), ts))),
+		)
+		s := nextClose.s
+		badge := tokyoActive.Render("ACTIVE")
+		if s.Action != ActionActive {
+			badge = tokyoInactive.Render(string(s.Action))
+		}
+		rows = append(rows,
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Bet:                    "), tokyoVal.Render(fmt.Sprintf("%s @ %.3f", strings.ToUpper(s.TargetSide), s.FairPriceYES))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("True Probability:       "), tokyoVal.Render(fmt.Sprintf("YES %.3f / NO %.3f  conf %.2f", s.TrueProbYES, s.TrueProbNO, s.Confidence))),
+		)
+		if s.VerifierLevel > 0 {
+			rows = append(rows, fmt.Sprintf("  %s  %s", tokyoLabel.Render("Verifier:               "), tokyoVal.Render(fmt.Sprintf("Level %.2f / 4  conf %.2f  %s", s.VerifierLevel, s.VerifierConf, badge))))
+		} else {
+			rows = append(rows, fmt.Sprintf("  %s  %s", tokyoLabel.Render("Quantum Conf / Source:  "), tokyoVal.Render(fmt.Sprintf("%.2f  %s  %s", s.Confidence, truncStr(s.Source, 12), badge))))
+		}
+		// Odds from the live book: both legs, mid, spread, depth.
+		b := nextClose.book
+		yb, ya := fOr0(b.YesBid), fOr0(b.YesAsk)
+		nb, na := fOr0(b.NoBid), fOr0(b.NoAsk)
+		mid := (yb + ya) / 2
+		if mid <= 0 {
+			mid = ya
+		}
+		spread := 0.0
+		if ya > yb {
+			spread = ya - yb
+		}
+		rows = append(rows,
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Odds YES:               "), tokyoVal.Render(fmt.Sprintf("bid %.3f  ask %.3f", yb, ya))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Odds NO:                "), tokyoVal.Render(fmt.Sprintf("bid %.3f  ask %.3f", nb, na))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Mid / Spread / Depth:   "), tokyoVal.Render(fmt.Sprintf("mid %.3f  spread %.3f  depth %.0f", mid, spread, b.YesDepth+b.NoDepth))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Edge / Max price:       "), tokyoVal.Render(fmt.Sprintf("edge %.3f  max %.3f", s.MinEdge, s.MaxBuyPrice))),
+		)
 	}
 
 	// Top signals — no abbreviations in labels.
@@ -170,4 +231,15 @@ func eventLabel(t EventType) string {
 	default:
 		return string(t)
 	}
+}
+
+// durClock renders a duration as HH:MM:SS for the close countdown.
+func durClock(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	s := int(d.Seconds()) % 60
+	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
 }
