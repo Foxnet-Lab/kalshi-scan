@@ -81,7 +81,7 @@ func run() error {
 	var client *genai.Client
 	var err error
 	switch strings.ToLower(os.Args[1]) {
-	case "verify", "check", "research":
+	case "verify", "check", "research", "verify-space":
 		client, err = genai.NewClient(ctx, &genai.ClientConfig{
 			APIKey:  key,
 			Backend: genai.BackendGeminiAPI,
@@ -97,6 +97,15 @@ func run() error {
 			return fmt.Errorf("usage: kalshi-gemini verify <question> [input...]")
 		}
 		return cmdVerify(ctx, os.Args[2], os.Args[3:])
+	case "verify-space":
+		n := 10
+		if len(os.Args) >= 3 {
+			fmt.Sscanf(os.Args[2], "%d", &n)
+		}
+		if n <= 0 {
+			n = 10
+		}
+		return cmdVerifySpace(ctx, n, defaultDataFile("gemini_verdicts.json"))
 	case "research":
 		dryRun := containsFlag(os.Args[2:], "--dry-run")
 		skipEmbed := containsFlag(os.Args[2:], "--no-embed")
@@ -130,6 +139,7 @@ USAGE
 
 SUBCOMMANDS
   verify <question> [input...]  ask Gemini Decision 1 to decide on a question
+  verify-space [n]              verify the scanner's ACTIVE signals with Decision 1
   research <topic> [--dry-run]  run researchers -> communicators -> embed -> verify
   check                         smoke-test every model in the registry
   status                        probe the opencode service the harness drives
