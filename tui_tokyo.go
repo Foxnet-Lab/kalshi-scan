@@ -337,63 +337,55 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	sep := 1
 	chunkW := (inner - sep*(cols-1)) / cols
 
-	// Label column: must fit "[COMMUNICATOR]" (14 chars with brackets).
-	labelW := 14
-	textW := chunkW - labelW - 3
-	if textW < 8 {
-		textW = 8
-	}
-	indent := strings.Repeat(" ", labelW+1)
+	// Agent title row: spans the full chunk width, sits ABOVE the content.
+	titleW := chunkW
 
-	// Build each agent's fixed-10-line chunk (chat-style, newest at bottom).
+	// Build each agent's fixed-line chunk (chat-style, newest at bottom):
+	// row 0 = title, rows 1..N = content (no inline label column).
 	type chunk struct {
 		agent   string
-		lines   []string // exactly fixedBlockLines rows, each exactly chunkW visible cols
+		lines   []string // title row + fixedBlockLines content rows, exactly chunkW cols
 		hasData bool
 	}
 	chunks := make([]chunk, 0, len(fixedAgentRowOrder))
 	for _, agent := range fixedAgentRowOrder {
 		cl := byRow[agent]
-		labelStyled := agentRowLabel(padCell("["+agent+"]", labelW))
+		title := cycCell("── "+agent+" "+strings.Repeat("─", maxInt(0, titleW-len(agent)-6)), titleW)
 
 		var stream []string
 		for i := 0; i < len(cl); i++ {
 			l := cl[i]
 			src := l.At.Format("15:04:05") + " " + l.Text
-			stream = append(stream, wrapRunes(src, textW)...)
+			stream = append(stream, wrapRunes(src, chunkW)...)
 		}
 		if len(stream) > fixedBlockLines {
 			stream = stream[len(stream)-fixedBlockLines:]
 		}
 
-		var block []string
+		block := []string{title}
 		if len(stream) == 0 {
-			block = append(block, labelStyled+" "+padCell(tokyoInactive.Render("waiting"), textW))
+			block = append(block, padCell(tokyoInactive.Render("no output yet"), chunkW))
 		} else {
 			for k := 0; k < len(stream); k++ {
-				if k == 0 {
-					block = append(block, labelStyled+" "+padCell(stream[k], textW))
-				} else {
-					block = append(block, indent+" "+padCell(stream[k], textW))
-				}
+				block = append(block, padCell(stream[k], chunkW))
 			}
 		}
-		for len(block) < fixedBlockLines {
-			block = append(block, indent+" "+strings.Repeat(" ", textW))
+		for len(block) < fixedBlockLines+1 { // title + content rows
+			block = append(block, strings.Repeat(" ", chunkW))
 		}
 		chunks = append(chunks, chunk{agent: agent, lines: block, hasData: len(stream) > 0})
 	}
 
 	// Stitch, dropping quietest chunks first if the page is taller than the
-	// pane (60 rows with all 6 chunks). The dashboard fallback also trims the
-	// tail, but we do chunk-level collapsing here so the live stream survives.
+	// pane. The dashboard fallback also trims the tail, but we do chunk-level
+	// collapsing here so the live stream survives.
 	rows := []string{title, pageRow, ""}
 	maxAllowed := heightOf(renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))) + paneHeight
 	renderAll := func(list []chunk) string {
 		out := []string{title, pageRow, ""}
 		for r := 0; r < len(list); r += cols {
 			group := list[r : r+minInt(cols, len(list)-r)]
-			for lineIdx := 0; lineIdx < fixedBlockLines; lineIdx++ {
+			for lineIdx := 0; lineIdx <= fixedBlockLines; lineIdx++ { // title + content
 				parts := make([]string, 0, len(group))
 				for ci := range group {
 					parts = append(parts, group[ci].lines[lineIdx])

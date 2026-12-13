@@ -73,34 +73,34 @@ func TestAgentOutputPageRenders(t *testing.T) {
 	// Feed out of canonical order: EXECUTOR last so bucketing must still put it
 	// in its fixed slot, not wherever it appeared.
 	log.push("[EXECUTOR] edge found KXT-2 -> placing")
-	// Tall pane: all six 10-line chunks render.
+	// Tall pane: all six 6-line chunks render (title row + content).
 	out := stripAnsi(renderAgentOutputPage(120, 120, log.snapshotPerAgent(6)))
-	for _, want := range []string{"LIVE AGENT OUTPUT", "[UNDERWRITER]", "[EXECUTOR]", "[RESEARCHER]", "[COMMUNICATOR]", "[EMBEDDER]", "[MISC]", "PAGE 2"} {
+	for _, want := range []string{"LIVE AGENT OUTPUT", "── UNDERWRITER", "── EXECUTOR", "── RESEARCHER", "── COMMUNICATOR", "── EMBEDDER", "── MISC", "PAGE 2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("agent page missing %q", want)
 		}
 	}
 	// Grid fills top-left -> bottom-right: UNDERWRITER and EXECUTOR share the
 	// first grid row (UNDERWRITER left of EXECUTOR), RESEARCHER appears after
-	// that row block starts. All three labels must be present in that order.
-	ui := strings.Index(out, "[UNDERWRITER]")
-	ei := strings.Index(out, "[EXECUTOR]")
-	ri := strings.Index(out, "[RESEARCHER]")
+	// that row block starts. All three title rows must be present in order.
+	ui := strings.Index(out, "── UNDERWRITER")
+	ei := strings.Index(out, "── EXECUTOR")
+	ri := strings.Index(out, "── RESEARCHER")
 	if !(ui >= 0 && ei > ui && ri >= 0) {
 		t.Errorf("grid order broken: UNDERWRITER=%d EXECUTOR=%d RESEARCHER=%d", ui, ei, ri)
 	}
 	// GEMINI-RAW merged into the RESEARCHER chunk body (its fragment present
-	// after the RESEARCHER label).
+	// after the RESEARCHER title row).
 	riClone := strings.Index(out[ri:], "GEMINI")
 	if riClone < 0 {
 		t.Errorf("RESEARCHER chunk should stream GEMINI-RAW content")
 	}
 	// Short pane: quiet (empty) chunks collapse so the live ones fit.
 	short := stripAnsi(renderAgentOutputPage(120, 25, log.snapshotPerAgent(6)))
-	if strings.Contains(short, "[MISC]") && !strings.Contains(short, "[UNDERWRITER]") {
+	if strings.Contains(short, "── MISC") && !strings.Contains(short, "── UNDERWRITER") {
 		t.Errorf("short pane should collapse quiet chunks but keep live ones")
 	}
-	if !strings.Contains(short, "[UNDERWRITER]") {
+	if !strings.Contains(short, "── UNDERWRITER") {
 		t.Errorf("short pane collapsed a live chunk:\n%s", short)
 	}
 }
@@ -187,7 +187,7 @@ func TestAgentMiscRowMerge(t *testing.T) {
 	log.push("[SCHEMA-RELOAD] +12 new targets")
 	log.push("[WS-BOOKS] stream +5 -> 5005 markets")
 	out := stripAnsi(renderAgentOutputPage(180, 40, log.snapshotPerAgent(6)))
-	if !strings.Contains(out, "[MISC]") {
+	if !strings.Contains(out, "── MISC") {
 		t.Fatalf("MISC row missing:\n%s", out)
 	}
 	// Chat-style flow: newest at the bottom of the MISC chunk. Short tokens that
