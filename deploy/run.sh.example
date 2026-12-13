@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
 # kalshi-scan production launcher.
 # Defaults to DRY-RUN. Remove --dry-run ONLY when you intend real money.
+# Defaults to the Gemini primary research pipeline when GEMINI_API_KEY is set.
 set -euo pipefail
 
 BIN="${BIN:-/usr/local/bin/kalshi-scan}"
 BASE="${BASE:-https://api.elections.kalshi.com/trade-api/v2}"
 KEY="${KEY:-2e1839fb-eb17-46ca-8fff-69ce5664eba2}"
 KEYFILE="${KEYFILE:-$HOME/.ssh/id_ed25519}"
-DURATION="${DURATION:-1800s}"
+DURATION="${DURATION:-0}"
 LOG="${LOG:-$HOME/.kalshi/logs/engine.log}"
+GEMINI_KEY="${GEMINI_API_KEY:-}"
+GEMINI_POLL="${GEMINI_POLL:-15s}"
+GEMINI_GROUNDING="${GEMINI_GROUNDING:-1}"
 
 mkdir -p "$HOME/.kalshi/logs" "$HOME/.kalshi/data"
+
+EXTRA_ARGS=()
+if [ -n "$GEMINI_KEY" ]; then
+  EXTRA_ARGS+=(--gemini-key "$GEMINI_KEY" --gemini-poll "$GEMINI_POLL")
+  if [ "$GEMINI_GROUNDING" = "1" ]; then
+    EXTRA_ARGS+=(--gemini-grounding)
+  fi
+fi
 
 # stdout stays on the terminal so the TUI owns the pane; stderr (client
 # warnings, API errors) goes to the log. Between TUI frames the 500ms redraw
@@ -18,7 +30,7 @@ mkdir -p "$HOME/.kalshi/logs" "$HOME/.kalshi/data"
 exec "$BIN" \
   --dual-agent --vector-infer \
   --dry-run \
-  --agent-duration "$DURATION" \
+  --agent-duration "$DURATION" --tui-tick 1500ms \
   --base "$BASE" \
   --key "$KEY" \
   --keyfile "$KEYFILE" \
@@ -30,4 +42,5 @@ exec "$BIN" \
   --max-daily-loss 10 \
   --max-resting-orders 20 \
   --kill-after-losses 10 \
+  "${EXTRA_ARGS[@]}" \
   2>>"$LOG"
