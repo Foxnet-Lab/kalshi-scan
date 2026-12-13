@@ -23,7 +23,6 @@ type dualAgentOpts struct {
 	maxDailyLoss    float64
 	maxResting      int
 	killAfterLosses int
-	feeds           bool
 	tui             bool
 	vectorInfer     bool
 	vectorStore     string
@@ -34,49 +33,17 @@ type dualAgentOpts struct {
 	vectorEFSearch  int
 }
 
-// defaultTargets returns a prototype target set spanning every verified free feed.
-func defaultTargets() []TargetMarket {
-	now := time.Now().UTC()
-	return []TargetMarket{
-		// True streaming crypto.
-		{Ticker: "KXBTC1M-WS-T49000", Series: "KXBTC1M", Category: "crypto", Feed: FeedCoinbaseWS, FeedKey: "BTC", Strike: 49000, CloseTime: now.Add(15 * time.Minute)},
-		{Ticker: "KXBTC1M-KRAKEN-T49000", Series: "KXBTC1M", Category: "crypto", Feed: FeedKrakenWS, FeedKey: "XBT/USD", Strike: 49000, CloseTime: now.Add(15 * time.Minute)},
-
-		// Fast REST crypto.
-		{Ticker: "KXBTC1M-CBREST-T50000", Series: "KXBTC1M", Category: "crypto", Feed: FeedCoinbaseREST, FeedKey: "BTC", Strike: 50000, CloseTime: now.Add(20 * time.Minute)},
-		{Ticker: "KXETH-CBREST-T1500", Series: "KXETH", Category: "crypto", Feed: FeedCoinbaseREST, FeedKey: "ETH", Strike: 1500, CloseTime: now.Add(20 * time.Minute)},
-		{Ticker: "KXBTC-KRAKENREST-T49000", Series: "KXBTC", Category: "crypto", Feed: FeedKrakenREST, FeedKey: "BTC", Strike: 49000, CloseTime: now.Add(20 * time.Minute)},
-		{Ticker: "KXBTC-COINGECKO-T50000", Series: "KXBTC", Category: "crypto", Feed: FeedCoinGecko, FeedKey: "BTC", Strike: 50000, CloseTime: now.Add(20 * time.Minute)},
-
-		// Weather.
-		{Ticker: "KXWEATHER-OPENMETEO-NYC", Series: "KXWEATHER", Category: "weather", Feed: FeedOpenMeteo, FeedKey: "NYC", City: "New York", Lat: 40.71, Lon: -74.01, Strike: 50, CloseTime: now.Add(30 * time.Minute)},
-		{Ticker: "KXWEATHER-METAR-KJFK", Series: "KXWEATHER", Category: "weather", Feed: FeedMETAR, FeedKey: "KJFK", Strike: 50, CloseTime: now.Add(30 * time.Minute)},
-		{Ticker: "KXWEATHER-NWSALERTS-NY", Series: "KXWEATHER", Category: "weather", Feed: FeedNWSAlerts, FeedKey: "NY", Strike: 0, CloseTime: now.Add(30 * time.Minute)},
-
-		// FX.
-		{Ticker: "KXFX-EURUSD", Series: "KXFX", Category: "fx", Feed: FeedFrankfurter, FeedKey: "EUR", Strike: 0.92, CloseTime: now.Add(24 * time.Hour)},
-		{Ticker: "KXFX-EURUSD-ALT", Series: "KXFX", Category: "fx", Feed: FeedExchangeRate, FeedKey: "EUR", Strike: 0.92, CloseTime: now.Add(24 * time.Hour)},
-
-		// Bitcoin network fees.
-		{Ticker: "KXFEES-MEMPOOL", Series: "KXFEES", Category: "fees", Feed: FeedMempool, FeedKey: "BTC", Strike: 3, CloseTime: now.Add(time.Hour)},
-		{Ticker: "KXFEES-BLOCKSTREAM", Series: "KXFEES", Category: "fees", Feed: FeedBlockstream, FeedKey: "BTC", Strike: 3, CloseTime: now.Add(time.Hour)},
-
-		// Events / macro / sports.
-		{Ticker: "KXQUAKE-GLOBAL", Series: "KXQUAKE", Category: "quake", Feed: FeedUSGS, FeedKey: "GLOBAL", Strike: 4.5, CloseTime: now.Add(time.Hour)},
-		{Ticker: "KXSPORTS-NBA", Series: "KXSPORTS", Category: "sports", Feed: FeedESPN, FeedKey: "GLOBAL", Strike: 0, CloseTime: now.Add(3 * time.Hour)},
-		{Ticker: "KXECON-CPI-FRED", Series: "KXECON", Category: "econ", Feed: FeedFRED, FeedKey: "CPIAUCSL", Strike: 337, CloseTime: now.Add(24 * time.Hour)},
-		{Ticker: "KXECON-CPI-BLS", Series: "KXECON", Category: "econ", Feed: FeedBLS, FeedKey: "CUUR0000SA0", Strike: 337, CloseTime: now.Add(24 * time.Hour)},
-	}
-}
-
 // loadTargets reads target markets from a JSON file if provided, or from a
 // schema output file (GUARANTEED + TIGHT entries become tradeable targets).
+// Production runs are schema-driven or file-driven only; there is no
+// built-in prototype ticker list.
 func loadTargets(path string, schemaPath string) ([]TargetMarket, error) {
 	if schemaPath != "" {
 		return targetsFromSchema(schemaPath)
 	}
 	if path == "" {
-		return defaultTargets(), nil
+		// No sources configured: nothing to research. The caller surfaces this.
+		return []TargetMarket{}, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -165,11 +132,13 @@ func runDualAgentMode(o dualAgentOpts) {
 		fmt.Fprintln(os.Stderr, "load targets:", err)
 		os.Exit(1)
 	}
-	// Verified live-feed targets (crypto spot, weather, FX) ride alongside
-	// schema-derived markets so research has real external data, not just books.
-	if o.feeds {
-		targets = append(targets, defaultTargets()...)
+	if len(targets) == 0 {
+		fmt.Fprintln(os.Stderr, "no research targets configured: pass --targets-from-schema or --tickers")
+		os.Exit(1)
 	}
+	// Production rule: every schema/file target must be verified against the
+	// exchange before the executor will trade it; prototype tickers never ship
+	// in the binary.
 	// fmt.Printf(...)
 
 	executor := NewExecutionAgent(space, client, o.dryRun)

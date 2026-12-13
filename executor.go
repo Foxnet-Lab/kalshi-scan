@@ -492,42 +492,12 @@ func (ea *ExecutionAgent) cancelAndPull(order *ManagedOrder, reason string) {
 // fetchBook parses the REAL Kalshi orderbook response: bids-only book in
 // orderbook_fp {yes_dollars, no_dollars}, each level = [price_dollars, count_fp].
 // Asks are implied: yes_ask = 1 - best_no_bid, no_ask = 1 - best_yes_bid.
+// Production rule: there is no synthetic book. No cached book and no client
+// means no trade — never a fabricated quote.
 func (ea *ExecutionAgent) fetchBook(ticker string) (*BookSnapshot, error) {
 	// Cached book from AgentSpace always wins (agents share this view).
 	if b, ok := ea.space.GetBook(ticker); ok {
 		return &b, nil
-	}
-
-	// In dry-run with no explicit book, synthesize a mock book seeded from the
-	// research signal so the prototype can actually demonstrate place + pull.
-	if ea.dryRun {
-		yesAsk := 0.70
-		if sig, ok := ea.space.GetSignal(ticker); ok {
-			if sig.Category == "deterministic" {
-				// guaranteed outcome: quote the ask just below MaxBuyPrice so the
-				// executor's edge math exercises cleanly against a $1 payout
-				yesAsk = math.Min(sig.MaxBuyPrice, 0.90)
-			} else {
-				yesAsk = math.Max(0.05, math.Min(0.95, sig.TrueProbYES-0.05))
-			}
-		}
-		yb := yesAsk - 0.03
-		if yb < 0.01 {
-			yb = 0.01
-		}
-		nb := 1.0 - yesAsk
-		ya := yesAsk
-		na := 1.0 - yb
-		return &BookSnapshot{
-			Ticker:    ticker,
-			YesBid:    &yb,
-			NoBid:     &nb,
-			YesAsk:    &ya,
-			NoAsk:     &na,
-			YesDepth:  500,
-			NoDepth:   250,
-			UpdatedAt: time.Now().UTC(),
-		}, nil
 	}
 
 	if ea.client == nil {
