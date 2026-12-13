@@ -139,6 +139,11 @@ func countTerminalLines(s string, width int) int {
 	return n
 }
 
+// heightOf returns the number of terminal rows the rendered frame occupies.
+func heightOf(out string) int {
+	return countTerminalLines(strings.TrimRight(out, "\n"), 1_000_000)
+}
+
 func (t *TUI) render() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -235,20 +240,46 @@ func (t *TUI) render() {
 
 	ledger := t.space.GetLedger()
 
-	out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger)
+	// Height budget: the box must fit fully inside the viewport (h rows) or
+	// the top rows scroll out (overflow) and each repaint churns the scrollback
+	// (flicker). Start with the panels, then trim the event tail (lowest value)
+	// until the whole dashboard fits.
+	var outFinal string
+	for {
+		out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger)
+		cells := heightOf(out)
+		if cells <= h {
+			outFinal = out
+			break
+		}
+		if len(tail) > 0 {
+			tail = tail[1:]
+			continue
+		}
+		if len(geminiSigs) > 0 {
+			geminiSigs = geminiSigs[:len(geminiSigs)-1]
+			continue
+		}
+		if len(topSigs) > 0 {
+			topSigs = topSigs[:len(topSigs)-1]
+			continue
+		}
+		outFinal = out // give up gracefully; nothing left to trim
+		break
+	}
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode.
 	// Overwrite-in-place: home the cursor, paint, then clear from the cursor
 	// to the end of the screen. No full-screen 2J blank per tick (that blank is
 	// the visible teardown). Differential: skip even that when the frame is
 	// byte-identical.
-	if out != t.lastFrame {
+	if t.lastFrame != outFinal {
 		fmt.Fprint(os.Stdout, "\033[H")
-		fmt.Fprint(os.Stdout, strings.ReplaceAll(out, "\n", "\r\n"))
+		fmt.Fprint(os.Stdout, strings.ReplaceAll(outFinal, "\n", "\r\n"))
 		fmt.Fprint(os.Stdout, "\033[J")
-		t.lastFrame = out
+		t.lastFrame = outFinal
 	}
-	t.lastLines = len(strings.Split(out, "\n"))
+	t.lastLines = strings.Count(outFinal, "\n") + 1
 	t.renders++
 }
 
