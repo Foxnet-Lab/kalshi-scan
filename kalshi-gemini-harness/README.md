@@ -4,6 +4,13 @@ Go harness that drives the **opencode service over HTTP** and the **Google AI
 Studio (Gemini) API** directly. Model roles and free-tier quotas are verified
 against the live API.
 
+> Part of the `kalshi-scan` monorepo ([Foxnet-Lab/kalshi-scan]); lives in the
+> `kalshi-gemini-harness/` directory. Build/run from that subdirectory (own
+> `go.mod`, module `kalshigemini`). When `OPENROUTER_API_KEY` is set, verify
+> and embedding calls route through OpenRouter BYOK (Decision-1 via
+> `/alpha/decisions`, embeddings via `/v1/embeddings`) with direct Gemini
+> fallback — matching the engine's transport.
+
 ## Models & roles (free tier, checked against the API)
 
 | Model | Role | RPM | TPM | RPD |

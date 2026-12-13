@@ -4,6 +4,16 @@ Single static Go binary: Kalshi research, scanning, and execution engine.
 No Python runtime, no Postgres, no Redis, no sidecars — one executable with
 everything in-process.
 
+Monorepo layout:
+
+```
+kalshi-scan/                # this engine (own go.mod)
+kalshi-gemini-harness/      # companion research/verify harness (separate go.mod,
+                            # module kalshigemini): Drive the gemma research →
+                            # communicate → embed → verify loop and check live
+                            # model access. See its README for commands.
+```
+
 ## What it does
 
 - **Full-board scanning** — sweeps the entire open Kalshi board (millions of
