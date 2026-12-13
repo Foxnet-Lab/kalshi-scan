@@ -23,8 +23,7 @@ var (
 			BorderForeground(tokyoPurple).
 			Background(tokyoBg).
 			Foreground(tokyoFg).
-			Padding(1, 2).
-			Width(94)
+			Padding(1, 2)
 
 	tokyoHeader = lipgloss.NewStyle().
 			Bold(true).
@@ -58,7 +57,7 @@ var (
 			Padding(0, 1)
 )
 
-func renderTokyoDashboard(uptime string, sigsCount, booksCount int, placed, pulled, filled int, resting, cxl, filledOrders int, storeCount int, brier float64, held int, topSigs []struct {
+func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int, placed, pulled, filled int, resting, cxl, filledOrders int, storeCount int, brier float64, held int, topSigs []struct {
 	Ticker string
 	S      EnrichedSignal
 }, tail []AgentEvent) string {
@@ -96,6 +95,9 @@ func renderTokyoDashboard(uptime string, sigsCount, booksCount int, placed, pull
 		}
 	}
 
-	content := strings.Join(rows, "\r\n")
-	return "\r\n" + tokyoBox.Render(content) + "\r\n"
+	content := strings.Join(rows, "\n")
+	if boxWidth < 40 {
+		boxWidth = 40
+	}
+	return tokyoBox.Width(boxWidth).Render(content)
 }

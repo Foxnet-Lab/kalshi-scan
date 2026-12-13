@@ -205,7 +205,7 @@ func (t *TUI) render() {
 	tail := make([]AgentEvent, len(t.tail))
 	copy(tail, t.tail)
 
-	out := renderTokyoDashboard(uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
+	out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode,
 	// no Lipgloss-dependent cursor arithmetic, no blank GetSize branch.
