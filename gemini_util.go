@@ -42,8 +42,8 @@ type scoreQLite struct {
 // ---------- prompt builders ----------
 
 // researchContextPrompt builds a rich oracle context from the live book plus
-// any external observations in the agent space (temperature, price, odds...).
-func researchContextPrompt(t TargetMarket, b BookSnapshot) string {
+// per-market metadata (title, rules, volume) and any external observations.
+func researchContextPrompt(t TargetMarket, b BookSnapshot, meta marketMeta) string {
 	yesBid := fOr0(b.YesBid)
 	yesAsk := fOr0(b.YesAsk)
 	noBid := fOr0(b.NoBid)
@@ -65,10 +65,19 @@ func researchContextPrompt(t TargetMarket, b BookSnapshot) string {
 		orb = "\nOracle observations: " + strings.Join(oracleHints, "; ") + "."
 	}
 
-	return fmt.Sprintf("Kalshi market %s (series %s, category %s).\n"+
+	metaStr := ""
+	if meta.Title != "" {
+		metaStr = fmt.Sprintf("\nMarket: %s. Status=%s Volume=%s Close=%s.",
+			meta.Title, meta.Status, meta.Volume, meta.Close)
+	}
+	if meta.Rules != "" {
+		metaStr += fmt.Sprintf(" Rules: %s.", meta.Rules)
+	}
+
+	return fmt.Sprintf("Kalshi market %s (series %s, category %s).%s\n"+
 		"LIVE BOOK: yes_bid=%.3f yes_ask=%.3f no_bid=%.3f no_ask=%.3f mid=%.3f spread=%.3f depth=%.0f "+
-		"book_sum=%.4f. Strike=%.3f. Close=%s.%s\n",
-		t.Ticker, t.Series, t.Category,
+		"book_sum=%.4f. Strike=%.3f. Close=%s.%s",
+		t.Ticker, t.Series, t.Category, metaStr,
 		yesBid, yesAsk, noBid, noAsk, mid, spread, depth, bookSum, t.Strike,
 		t.CloseTime.UTC().Format("15:04 Jan 02"), orb)
 }

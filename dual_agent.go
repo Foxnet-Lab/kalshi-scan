@@ -304,6 +304,7 @@ func runDualAgentMode(o dualAgentOpts) {
 	if o.geminiKey != "" {
 		geminiRes, err = newGeminiResearcher(space, geminiOpts{
 			apiKey:      o.geminiKey,
+			kclient:     client,
 			pollEvery:   o.geminiPoll,
 			grounding:   o.geminiGrounding,
 			minVerifier: 0.45,

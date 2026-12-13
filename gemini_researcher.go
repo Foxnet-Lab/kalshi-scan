@@ -27,6 +27,7 @@ import (
 type geminiResearcher struct {
 	space       *AgentSpace
 	client      *genai.Client
+	kclient     *Client // Kalshi trade client for market metadata lookups
 	apiKey      string
 	pollEvery   time.Duration
 	researchPM  time.Duration // per-market pacing to stay under RPM
@@ -38,15 +39,28 @@ type geminiResearcher struct {
 	mu      sync.Mutex
 	g       *quotaSlim
 	dataDir string
+	meta    map[string]marketMeta // cached market metadata
+	metaLk  sync.Mutex
 }
 
 type geminiOpts struct {
 	apiKey      string
+	kclient     *Client
 	pollEvery   time.Duration
 	grounding   bool
 	minVerifier float64
 	verifierLvl float64 // rubric level (0..4) required for agreement, default 3.0
 	verbose     bool
+}
+
+// marketMeta is the per-market distinguishing context fetched from Kalshi.
+type marketMeta struct {
+	Title  string `json:"title"`
+	Rules  string `json:"rules_primary"`
+	Volume string `json:"volume"`
+	Close  string `json:"close_time"`
+	Status string `json:"status"`
+	Strike string `json:"strike"`
 }
 
 func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, error) {
@@ -69,6 +83,7 @@ func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, er
 	return &geminiResearcher{
 		space:       space,
 		client:      client,
+		kclient:     o.kclient,
 		apiKey:      o.apiKey,
 		pollEvery:   o.pollEvery,
 		grounding:   o.grounding,
@@ -77,6 +92,7 @@ func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, er
 		verbose:     o.verbose,
 		g:           newQuotaSlim(),
 		dataDir:     kalshiDataDir(),
+		meta:        map[string]marketMeta{},
 	}, nil
 }
 
@@ -125,6 +141,50 @@ func (r *geminiResearcher) researchAll(ctx context.Context) {
 	r.saveVerdicts(ctx)
 }
 
+// metadataOf returns cached market metadata, fetching once from Kalshi on
+// first use. Gives the model real per-market context (title, rules, volume)
+// so reads vary instead of defaulting to the uniform book.
+func (r *geminiResearcher) metadataOf(ticker string) marketMeta {
+	r.metaLk.Lock()
+	if m, ok := r.meta[ticker]; ok {
+		r.metaLk.Unlock()
+		return m
+	}
+	r.metaLk.Unlock()
+
+	m := marketMeta{Status: "unknown"}
+	if r.kclient != nil {
+		if body, err := r.kclient.authedGet("/markets/"+ticker, nil); err == nil {
+			var mr struct {
+				Market struct {
+					Title     string `json:"title"`
+					Rules     string `json:"rules_primary"`
+					Volume    string `json:"volume"`
+					CloseTime string `json:"close_time"`
+					Status    string `json:"status"`
+					SubTitle  string `json:"sub_title"`
+				} `json:"market"`
+			}
+			if json.Unmarshal(body, &mr) == nil {
+				m = marketMeta{
+					Title:  mr.Market.Title,
+					Rules:  firstN(mr.Market.Rules, 140),
+					Volume: mr.Market.Volume,
+					Close:  mr.Market.CloseTime,
+					Status: mr.Market.Status,
+				}
+				if mr.Market.SubTitle != "" {
+					m.Title += " — " + firstN(mr.Market.SubTitle, 60)
+				}
+			}
+		}
+	}
+	r.metaLk.Lock()
+	r.meta[ticker] = m
+	r.metaLk.Unlock()
+	return m
+}
+
 // researchOne runs the researcher -> communicator -> verifier stack for one
 // market and publishes the EnrichedSignal.
 func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
@@ -132,7 +192,8 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 	if !ok {
 		return
 	}
-	ctxPrompt := researchContextPrompt(t, book)
+	meta := r.metadataOf(t.Ticker)
+	ctxPrompt := researchContextPrompt(t, book, meta)
 
 	// Researchers (2x flash-lite, parallel, optional grounding).
 	resCh := make(chan researchResultLite, 2)
@@ -265,8 +326,8 @@ func (r *geminiResearcher) generate(ctx context.Context, model, prompt string, p
 			return researchResultLite{model: model, text: partsToText(resp)}, nil
 		}
 		lastErr = err
-		if strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), "429") {
-			time.Sleep(time.Duration(attempt+2) * time.Second)
+		if isTransientError(err) {
+			time.Sleep(time.Duration(attempt+2) * 2 * time.Second)
 			continue
 		}
 		break
@@ -377,8 +438,10 @@ func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prom
 		resp, err := r.client.Models.GenerateContent(ctx, "gemma-4-31b-it", genai.Text(prompt), cfg)
 		if err != nil {
 			lastErr = err
-			if strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), "429") {
-				time.Sleep(time.Duration(attempt+2) * time.Second)
+			// Retry transient network + rate-limit errors (503/429 timeouts and
+			// context-deadline errors), which the earlier code skipped.
+			if isTransientError(err) {
+				time.Sleep(time.Duration(attempt+2) * 2 * time.Second)
 				continue
 			}
 			break
@@ -393,11 +456,26 @@ func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prom
 		}
 		if math.IsNaN(est.Probability) || est.Probability < 0 || est.Probability > 1 {
 			lastErr = fmt.Errorf("structured prob invalid: %v", est.Probability)
-			break
+			continue
 		}
 		return est, nil
 	}
 	return est, lastErr
+}
+
+// isTransientError reports errors worth retrying: 429/503, timeouts, and
+// network resets.
+func isTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, sub := range []string{"429", "503", "UNAVAILABLE", "timeout", "deadline", "connection", "reset", "EOF"} {
+		if strings.Contains(strings.ToLower(s), strings.ToLower(sub)) {
+			return true
+		}
+	}
+	return false
 }
 
 func floatPtr(f float64) *float64 { return &f }
