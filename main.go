@@ -428,7 +428,7 @@ func main() {
 	geminiPoll := flag.Duration("gemini-poll", 20*time.Second, "Gemini researcher poll interval")
 	geminiGrounding := flag.Bool("gemini-grounding", false, "enable Google Search grounding on Gemini research calls")
 	geminiVerbose := flag.Bool("gemini-verbose", false, "log every Gemini research result to stderr")
-	geminiVerLvl := flag.Float64("gemini-verifier-level", 3.0, "Gemini Decision-1 rubric level (0-4) required for research agreement; NO-side uses 4-level")
+	geminiVerLvl := flag.Float64("gemini-verifier-level", 0.7, "Gemini Decision-1 agreement magnitude: |verifier_level-2| must be >= this for ACTIVE (0.7 default; lower = more trades, higher = stricter)")
 	wsBooks := flag.Bool("ws-books", true, "dual-agent: stream live orderbooks over WebSocket instead of REST polling")
 	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
 	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")

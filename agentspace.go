@@ -268,6 +268,19 @@ func (s *AgentSpace) GetAllSignals() []EnrichedSignal {
 	return out
 }
 
+// GetAllSignalActions returns signals filtered by action.
+func (s *AgentSpace) GetAllSignalActions(a SignalAction) []EnrichedSignal {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []EnrichedSignal
+	for _, sig := range s.signals {
+		if sig.Action == a {
+			out = append(out, sig)
+		}
+	}
+	return out
+}
+
 // UpdateBook is called by the Execution Agent when parsing fresh orderbook data.
 func (s *AgentSpace) UpdateBook(book BookSnapshot) {
 	s.mu.Lock()

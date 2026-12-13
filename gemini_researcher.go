@@ -33,7 +33,7 @@ type geminiResearcher struct {
 	researchPM  time.Duration // per-market pacing to stay under RPM
 	grounding   bool          // enable Google Search grounding
 	minVerifier float64       // decision-1 confidence gate for ACTIVE
-	verifierLvl float64       // decision-1 rubric level (0..4) for agreement
+	verifierLvl float64       // agreement magnitude: |V-2| >= verifierLvl required
 	verbose     bool
 
 	mu      sync.Mutex
@@ -49,7 +49,7 @@ type geminiOpts struct {
 	pollEvery   time.Duration
 	grounding   bool
 	minVerifier float64
-	verifierLvl float64 // rubric level (0..4) required for agreement, default 3.0
+	verifierLvl float64 // agreement magnitude: |V-2| >= verifierLvl required (default 0.7)
 	verbose     bool
 }
 
@@ -71,7 +71,7 @@ func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, er
 		o.minVerifier = 0.45
 	}
 	if o.verifierLvl <= 0 {
-		o.verifierLvl = 3.0
+		o.verifierLvl = 0.7
 	}
 	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
 		APIKey:  o.apiKey,
@@ -242,23 +242,25 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 	}
 
 	// Direction-aware verifier gate. Level is a 0..4 rubric where
-	// 0=Strong NO, 2=Neutral, 4=Strong YES. For the research read to go
-	// ACTIVE, the verifier must AGREE in direction, not just clear a level
-	// bar: a research-YES read needs Level >= verifierLvl; a research-NO
-	// read needs Level <= (4 - verifierLvl). Agreement with sufficient
-	// confidence is the only ACTIVE path.
+	// 0=Strong NO, 2=Neutral, 4=Strong YES. The verifier must AGREE in
+	// direction with the research read. Agreement threshold is calibrated to
+	// real Decision-1 output (consistently 1-2.5 on thin sport markets): we
+	// require |V - 2| >= 0.7 (YES needs V>=2.7, NO needs V<=1.3) not a perfect
+	// 3.0+. The executor's size cap + fee math are the risk control, not a
+	// veto at near-certainty.
+	agreeMag := r.verifierLvl
 	agrees := false
-	if side == "yes" && vlv.Level >= r.verifierLvl {
+	if side == "yes" && vlv.Level >= (2+agreeMag) {
 		agrees = true
-	} else if side == "no" && vlv.Level <= (4-r.verifierLvl) {
+	} else if side == "no" && vlv.Level <= (2-agreeMag) {
 		agrees = true
 	}
 
 	// Strong opposition: verifier reliably points the other way. That is an
 	// override, not just a weak read — mark PULL so standing bets get pulled.
 	opposes := false
-	if (side == "yes" && vlv.Level <= (4-r.verifierLvl)) ||
-		(side == "no" && vlv.Level >= r.verifierLvl) {
+	if (side == "yes" && vlv.Level <= (2-agreeMag)) ||
+		(side == "no" && vlv.Level >= (2+agreeMag)) {
 		opposes = true
 	}
 
@@ -267,7 +269,7 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 	case verr != nil:
 		// no verifier: research-only signal, never tradeable
 		action = ActionNeutral
-	case opposes && conf >= 0.6:
+	case opposes && conf >= 0.55:
 		// verifier contradicts the trade direction with conviction
 		action = ActionPull
 		if side == "yes" {
@@ -276,21 +278,8 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 			side = "yes"
 		}
 	case agrees && conf >= r.minVerifier:
-		// Extreme-probability reads need extra confidence: a p=0.98 claim with
-		// conf 0.45 is a false positive; a p=0.98 claim needs ~0.85 confidence
-		// to be believed. Scale the bar with how far from 0.5 we are.
-		need := r.minVerifier
-		dev := math.Abs(prob - 0.5)
-		if dev > 0.40 {
-			need = 0.80
-		} else if dev > 0.25 {
-			need = 0.65
-		}
-		if conf >= need {
-			action = ActionActive
-		} else {
-			action = ActionNeutral
-		}
+		// Research and verifier agree in direction with adequate confidence.
+		action = ActionActive
 	default:
 		action = ActionNeutral
 	}

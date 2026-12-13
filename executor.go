@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,6 +39,9 @@ type ExecutionAgent struct {
 	lastBalance       *BalanceInfo
 	verified          map[string]bool
 	unverified        map[string]bool
+	throtMu           sync.Mutex
+	throt             map[string]time.Time
+	i                 int // poll counter for heartbeat
 }
 
 // NewExecutionAgent creates an orderbook parser and betting executor.
@@ -56,6 +61,7 @@ func NewExecutionAgent(space *AgentSpace, client *Client, dryRun bool) *Executio
 		killAfterLosses:  10,
 		verified:         make(map[string]bool),
 		unverified:       make(map[string]bool),
+		throt:            make(map[string]time.Time),
 	}
 }
 
@@ -78,6 +84,13 @@ func (ea *ExecutionAgent) Run(ctx context.Context) {
 		case <-reconTicker.C:
 			ea.reconcile()
 		case <-ticker.C:
+			// Heartbeat: proves the executor loop is alive even when no
+			// signal clears the gates. Every 15th tick (15s).
+			if ea.i%15 == 0 {
+				fmt.Fprintf(os.Stderr, "[EXECUTOR] heartbeat: active=%d ticker=%d\n",
+					len(ea.space.GetAllSignalActions(ActionActive)), ea.i)
+			}
+			ea.i++
 			ea.evaluateAllMarkets()
 			ea.manageRestingOrders()
 		}
@@ -93,7 +106,7 @@ func (ea *ExecutionAgent) reconcile() {
 	}
 	open, err := ea.client.GetOpenOrders("")
 	if err != nil {
-		fmt.Printf("[EXECUTOR] reconcile: open orders unavailable: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR] reconcile: open orders unavailable: %v\n", err)
 		return
 	}
 	exchangeResting := make(map[string]OpenOrder, len(open))
@@ -123,14 +136,14 @@ func (ea *ExecutionAgent) reconcile() {
 					}
 					ea.dailyRiskUsed += loss
 					ea.space.UpdateOrderStatus(order.OrderID, "FILLED", filled)
-					fmt.Printf("[EXECUTOR] Reconcile: %s FILLED %.0f (exposure used %.2f/%.2f)\n",
+					fmt.Fprintf(os.Stderr, "[EXECUTOR] Reconcile: %s FILLED %.0f (exposure used %.2f/%.2f)\n",
 						order.OrderID, filled, ea.dailyRiskUsed, ea.maxDailyLoss)
 				} else if filled > 0 {
 					ea.space.UpdateOrderStatus(order.OrderID, "PARTIAL", filled)
-					fmt.Printf("[EXECUTOR] Reconcile: %s partial fill %.0f/%.0f\n", order.OrderID, filled, order.Count)
+					fmt.Fprintf(os.Stderr, "[EXECUTOR] Reconcile: %s partial fill %.0f/%.0f\n", order.OrderID, filled, order.Count)
 				} else {
 					ea.space.UpdateOrderStatus(order.OrderID, "CANCELLED", 0)
-					fmt.Printf("[EXECUTOR] Reconcile: %s vanished from exchange -> CANCELLED\n", order.OrderID)
+					fmt.Fprintf(os.Stderr, "[EXECUTOR] Reconcile: %s vanished from exchange -> CANCELLED\n", order.OrderID)
 				}
 			}
 			continue
@@ -142,7 +155,7 @@ func (ea *ExecutionAgent) reconcile() {
 			}
 			ea.dailyRiskUsed += loss
 			ea.space.UpdateOrderStatus(order.OrderID, order.Status, ex.FillCount)
-			fmt.Printf("[EXECUTOR] Reconcile: %s fill_count now %.0f (exposure used %.2f/%.2f)\n",
+			fmt.Fprintf(os.Stderr, "[EXECUTOR] Reconcile: %s fill_count now %.0f (exposure used %.2f/%.2f)\n",
 				order.OrderID, ex.FillCount, ea.dailyRiskUsed, ea.maxDailyLoss)
 		}
 	}
@@ -152,7 +165,7 @@ func (ea *ExecutionAgent) reconcile() {
 func (ea *ExecutionAgent) handleAgentEvent(ev AgentEvent) {
 	switch ev.Type {
 	case EventSignalPull:
-		fmt.Printf("[EXECUTOR] Received URGENT PULL signal for %s -> canceling active orders!\n", ev.Ticker)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR] Received URGENT PULL signal for %s -> canceling active orders!\n", ev.Ticker)
 		ea.pullOrdersForTicker(ev.Ticker, "Emergency pull requested by research agent")
 	case EventSignalUpdated:
 		sig, ok := ev.Payload.(EnrichedSignal)
@@ -179,6 +192,7 @@ func (ea *ExecutionAgent) evaluateAllMarkets() {
 func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 	sig, ok := ea.space.GetSignal(ticker)
 	if !ok || sig.Action != ActionActive {
+		ea.logThrottled("[EXECUTOR] eval %s: no active signal now (ok=%v)\n", ticker, ok)
 		return
 	}
 
@@ -186,6 +200,7 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 	// exchange. Research-only prototype targets feed the inference agent but
 	// never receive orders.
 	if !ea.verifiedTicker(ticker) {
+		ea.logThrottled("[EXECUTOR] skip %s: ticker unverified on exchange\n", ticker)
 		return
 	}
 
@@ -225,12 +240,14 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 
 	// Don't duplicate resting orders on the same market
 	if len(ea.space.GetActiveOrdersForTicker(ticker)) > 0 {
+		ea.logThrottled("[EXECUTOR] skip %s: already resting\n", ticker)
 		return
 	}
 
 	// Fetch current book for this market
 	book, err := ea.fetchBook(ticker)
 	if err != nil {
+		ea.logThrottled("[EXECUTOR] skip %s: no book (%v)\n", ticker, err)
 		return
 	}
 	ea.space.UpdateBook(*book)
@@ -247,7 +264,7 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 				ea.placeOrder(ticker, "bid", "yes", marketAsk, ea.maxOrderSize, sig, net)
 				return
 			}
-			fmt.Printf("[EXECUTOR][FEES] %s YES edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
+			fmt.Fprintf(os.Stderr, "[EXECUTOR][FEES] %s YES edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
 		}
 	}
 
@@ -265,7 +282,7 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 				ea.placeOrder(ticker, "ask", "no", yesPriceForNoBuy, ea.maxOrderSize, sig, net)
 				return
 			}
-			fmt.Printf("[EXECUTOR][FEES] %s NO edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
+			fmt.Fprintf(os.Stderr, "[EXECUTOR][FEES] %s NO edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
 		}
 	}
 }
@@ -310,13 +327,13 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 	}
 
 	if ea.riskLocked {
-		fmt.Printf("[EXECUTOR][RISK] Trading locked: %s (order refused on %s)\n", ea.riskLockReason, ticker)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] Trading locked: %s (order refused on %s)\n", ea.riskLockReason, ticker)
 		return
 	}
 
 	// Hard cap on concurrent resting orders.
 	if n := len(ea.space.GetActiveOrders()); n >= ea.maxRestingOrders {
-		fmt.Printf("[EXECUTOR][RISK] %d resting orders >= cap %d (order refused on %s)\n", n, ea.maxRestingOrders, ticker)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] %d resting orders >= cap %d (order refused on %s)\n", n, ea.maxRestingOrders, ticker)
 		return
 	}
 
@@ -326,7 +343,7 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 		potentialLoss = (1.0 - priceDollars) * count // buying NO: lose 1-p per contract
 	}
 	if ea.dailyRiskUsed+potentialLoss > ea.maxDailyLoss {
-		fmt.Printf("[EXECUTOR][RISK] Exposure %.2f + %.2f would exceed daily cap %.2f (order refused on %s)\n",
+		fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] Exposure %.2f + %.2f would exceed daily cap %.2f (order refused on %s)\n",
 			ea.dailyRiskUsed, potentialLoss, ea.maxDailyLoss, ticker)
 		return
 	}
@@ -334,7 +351,7 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 	// Live-mode balance sanity: never order more notional than the account holds.
 	if !ea.dryRun && ea.client != nil {
 		if bal, ok := ea.currentBalance(); ok && potentialLoss > bal.BalanceDollars*0.5 {
-			fmt.Printf("[EXECUTOR][RISK] Order exposure %.2f exceeds half of balance %.2f (refused on %s)\n",
+			fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] Order exposure %.2f exceeds half of balance %.2f (refused on %s)\n",
 				potentialLoss, bal.BalanceDollars, ticker)
 			return
 		}
@@ -343,7 +360,7 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 	clientOrderID := fmt.Sprintf("hh_%d", time.Now().UnixNano()%1000000)
 	priceFP := priceToFP(priceDollars)
 
-	fmt.Printf("[EXECUTOR] Edge found on %s: Target=%s Price=$%.4f Edge=+%.1f%% (TrueProbYES=%.3f conf=%.2f) -> PLACING %s %.0f contracts\n",
+	fmt.Fprintf(os.Stderr, "[EXECUTOR] Edge found on %s: Target=%s Price=$%.4f Edge=+%.1f%% (TrueProbYES=%.3f conf=%.2f) -> PLACING %s %.0f contracts\n",
 		ticker, contract, priceDollars, edge*100.0, sig.TrueProbYES, sig.Confidence, strings.ToUpper(side), count)
 
 	orderID := "sim_" + clientOrderID
@@ -361,7 +378,7 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 		}
 		res, err := ea.client.PlaceOrder(req)
 		if err != nil {
-			fmt.Printf("[EXECUTOR] Order REJECTED on %s: %v\n", ticker, err)
+			fmt.Fprintf(os.Stderr, "[EXECUTOR] Order REJECTED on %s: %v\n", ticker, err)
 			return
 		}
 		orderID = res.OrderID
@@ -369,9 +386,9 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 		if res.FillCount >= count {
 			status = "FILLED"
 		}
-		fmt.Printf("[EXECUTOR] LIVE ORDER SUCCESS: ID=%s Fills=%.0f Status=%s\n", orderID, res.FillCount, status)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR] LIVE ORDER SUCCESS: ID=%s Fills=%.0f Status=%s\n", orderID, res.FillCount, status)
 	} else {
-		fmt.Printf("[EXECUTOR] [DRY-RUN SIMULATED ORDER] Placed %s on %s at %s\n", side, ticker, priceFP)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR] [DRY-RUN SIMULATED ORDER] Placed %s on %s at %s\n", side, ticker, priceFP)
 	}
 
 	// Filled exposure accrues against the daily loss budget immediately.
@@ -402,6 +419,20 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 	_ = ea.space.SaveToFile()
 }
 
+// logThrottled writes a diagnostic line to stderr at most once per 5s per
+// ticker, so live skip-reasons are visible without flooding the log.
+func (ea *ExecutionAgent) logThrottled(format string, args ...any) {
+	ea.throtMu.Lock()
+	key := fmt.Sprintf(format, args...)
+	if t, ok := ea.throt[key]; ok && time.Since(t) < 5*time.Second {
+		ea.throtMu.Unlock()
+		return
+	}
+	ea.throt[key] = time.Now()
+	ea.throtMu.Unlock()
+	fmt.Fprintf(os.Stderr, format, args...)
+}
+
 // verifiedTicker returns true if the ticker was confirmed to exist on the
 // production exchange. Results are cached; misses are re-checked at most once
 // per run so a temporarily rate-limited lookup does not permanently blacklist.
@@ -419,7 +450,7 @@ func (ea *ExecutionAgent) verifiedTicker(ticker string) bool {
 	}
 	exists, err := ea.client.MarketExists(ticker)
 	if err != nil {
-		fmt.Printf("[EXECUTOR][RISK] ticker verification unavailable for %s: %v (refusing to trade)\n", ticker, err)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] ticker verification unavailable for %s: %v (refusing to trade)\n", ticker, err)
 		return false
 	}
 	if exists {
@@ -427,7 +458,7 @@ func (ea *ExecutionAgent) verifiedTicker(ticker string) bool {
 		return true
 	}
 	ea.unverified[ticker] = true
-	fmt.Printf("[EXECUTOR][RISK] %s not found on production exchange: research-only, no orders\n", ticker)
+	fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] %s not found on production exchange: research-only, no orders\n", ticker)
 	return false
 }
 
@@ -481,7 +512,7 @@ func (ea *ExecutionAgent) manageRestingOrders() {
 				if ea.killAfterLosses > 0 && ea.consecutiveLosses >= ea.killAfterLosses {
 					ea.riskLocked = true
 					ea.riskLockReason = fmt.Sprintf("kill switch: %d consecutive edge-collapse pulls", ea.consecutiveLosses)
-					fmt.Printf("[EXECUTOR][RISK] %s\n", ea.riskLockReason)
+					fmt.Fprintf(os.Stderr, "[EXECUTOR][RISK] %s\n", ea.riskLockReason)
 				}
 				continue
 			}
@@ -506,13 +537,13 @@ func (ea *ExecutionAgent) pullOrdersForTicker(ticker, reason string) {
 
 // cancelAndPull pulls the resting order off the books immediately.
 func (ea *ExecutionAgent) cancelAndPull(order *ManagedOrder, reason string) {
-	fmt.Printf("[EXECUTOR] PULLING ORDER %s on %s: %s\n", order.OrderID, order.Ticker, reason)
+	fmt.Fprintf(os.Stderr, "[EXECUTOR] PULLING ORDER %s on %s: %s\n", order.OrderID, order.Ticker, reason)
 	order.Status = "PULLING"
 
 	if !ea.dryRun && ea.client != nil && !strings.HasPrefix(order.OrderID, "sim_") {
 		err := ea.client.CancelOrder(order.OrderID, order.Ticker)
 		if err != nil {
-			fmt.Printf("[EXECUTOR] Cancel API error for %s: %v\n", order.OrderID, err)
+			fmt.Fprintf(os.Stderr, "[EXECUTOR] Cancel API error for %s: %v\n", order.OrderID, err)
 		}
 	}
 
