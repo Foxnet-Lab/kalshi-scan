@@ -284,10 +284,11 @@ func agentRowLabel(label string) string {
 
 // renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): one fixed row per agent
 // — UNDERWRITER / EXECUTOR / RESEARCHER / COMMUNICATOR / EMBEDDER / MISC —
-// each streaming that agent's newest captured lines. Every line WRAPS to the
-// row's text width, and each agent's block truncates to at most 5 wrapped
-// rows (fewer on short panes) so the whole page fits. Newest line first,
-// continuation lines indent under the label; stable order always.
+// each streaming that agent's newest captured lines chat-style: a fixed
+// 5-line block per agent, lines flowing bottom-ward (newest at the bottom,
+// like a terminal chat generation), each line wrapped at the screen edge, and
+// the oldest content scrolling off the top. Blocks are always exactly 5 rows
+// so the page layout never jumps.
 func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
 	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
@@ -307,47 +308,53 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 
 	// Label column: fixed width so all rows align. Longest labels are
 	// "[UNDERWRITER]" and "[COMMUNICATOR]" (13 chars); pad to 14.
+	const fixedBlockLines = 5
 	labelW := 14
 	textW := inner - labelW - 2 // gap between label column and text
 	indent := strings.Repeat(" ", labelW+1)
+	blankContinuation := strings.Repeat(" ", textW+1) // keep the 5th row height even when empty
 
-	// Height budget: title + page row + 6 bands must fit the pane; each agent
-	// shows at most 5 wrapped lines, fewer when the pane is short.
 	rows := []string{title, pageRow, ""}
-	maxAgentLines := 5
-	perBand := (paneHeight - 4) / len(fixedAgentRowOrder)
-	if perBand < maxAgentLines {
-		maxAgentLines = perBand
-	}
-	if maxAgentLines < 1 {
-		maxAgentLines = 1
-	}
-
 	for _, row := range fixedAgentRowOrder {
 		cl := byRow[row]
 		label := agentRowLabel(padCell("["+row+"]", labelW))
-		if len(cl) == 0 {
-			rows = append(rows, label+" "+tokyoInactive.Render("no output yet"))
-			continue
-		}
-		// Newest first; wrap each line, accumulating wrapped segments until the
-		// block reaches maxAgentLines rows. Continuation lines indent.
-		block := make([]string, 0, maxAgentLines)
-		first := true
-		for i := 0; i < len(cl) && len(block) < maxAgentLines; i++ {
+
+		// Build the wrapped stream chronologically (oldest -> newest) so the
+		// block reads top-to-bottom like a chat; the last 5 wrapped segments
+		// form the sliding window with the newest at line 5.
+		var stream []string
+		for i := len(cl) - 1; i >= 0; i-- { // byRow is newest-first; walk backwards
 			l := cl[i]
 			src := l.At.Format("15:04:05") + " " + l.Text
-			for _, seg := range wrapRunes(src, textW) {
-				if len(block) >= maxAgentLines {
-					break
-				}
-				if first {
-					block = append(block, label+" "+seg)
-					first = false
-				} else {
-					block = append(block, indent+" "+seg)
-				}
+			stream = append(stream, wrapRunes(src, textW)...)
+		}
+		if len(stream) > fixedBlockLines {
+			stream = stream[len(stream)-fixedBlockLines:]
+		}
+
+		// Render exactly fixedBlockLines rows: first has the label, the rest
+		// indent under it; wrap beyond line 5 scrolls off the top.
+		block := make([]string, 0, fixedBlockLines)
+		lineInBlock := 0
+		for k := 0; k < len(stream); k++ {
+			if lineInBlock >= fixedBlockLines {
+				break
 			}
+			if lineInBlock == 0 {
+				block = append(block, label+" "+stream[k])
+			} else {
+				block = append(block, indent+" "+stream[k])
+			}
+			lineInBlock++
+		}
+		// Pad to a fixed 5-line block (full line 5 height preserved).
+		for lineInBlock < fixedBlockLines {
+			if lineInBlock == 0 {
+				block = append(block, label+" "+tokyoInactive.Render("no output yet"))
+			} else {
+				block = append(block, indent+" "+blankContinuation)
+			}
+			lineInBlock++
 		}
 		rows = append(rows, block...)
 	}

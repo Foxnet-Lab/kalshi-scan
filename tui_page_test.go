@@ -180,12 +180,12 @@ func TestAgentMiscRowMerge(t *testing.T) {
 	if !strings.Contains(out, "[MISC]") {
 		t.Fatalf("MISC row missing:\n%s", out)
 	}
-	// The newest WS-BOOKS line must appear before the SCHEMA line inside the
-	// MISC band (both streamed newest-first).
+	// Chat-style flow: newest at the bottom of the MISC block, so the latest
+	// WS-BOOKS line ("stream +5") must appear BELOW the earlier SCHEMA line.
 	wi := strings.Index(out, "stream +5")
 	si := strings.Index(out, "+12 new")
-	if !(wi >= 0 && si > wi) {
-		t.Errorf("MISC row should stream newest-first: WS(+5)@%d before SCHEMA@%d", wi, si)
+	if !(si >= 0 && wi > si) {
+		t.Errorf("MISC row should stream newest-at-bottom: WS(+5)@%d after SCHEMA@%d", wi, si)
 	}
 }
 
