@@ -306,25 +306,32 @@ func main() {
 	dualAgentMode := flag.Bool("dual-agent", false, "run dual-agent live research + execution engine")
 	agentDryRun := flag.Bool("dry-run", true, "dry-run mode for execution agent (simulate orders)")
 	agentDuration := flag.Duration("agent-duration", 15*time.Second, "runtime duration for dual-agent prototype")
-	agentSpaceFile := flag.String("space-file", "/tmp/opencode/agent_space.json", "file path for common agent space state")
+	agentSpaceFile := flag.String("space-file", defaultKalshiHome()+"/data/agent_space.json", "file path for common agent space state")
 	tuiEnabled := flag.Bool("tui", true, "dual-agent: render live dashboard at the bottom of the terminal (auto-disables on non-TTY)")
 	schemaTargets := flag.String("targets-from-schema", "", "use GUARANTEED/TIGHT markets from schema JSON as targets")
+	feedsOn := flag.Bool("feeds", false, "dual-agent: add verified live-feed targets (crypto/weather/fx) to the research set")
 	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
 	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")
+	maxDailyLoss := flag.Float64("max-daily-loss", 25.0, "executor: stop trading for the day after this much potential loss exposure (USD)")
+	maxRestingOrders := flag.Int("max-resting-orders", 20, "executor: hard cap on concurrently resting orders")
+	killAfterLosses := flag.Int("kill-after-losses", 10, "executor: lock trading for the day after N consecutive edge-collapse pulls")
 	vectorInfer := flag.Bool("vector-infer", false, "run kNN vector inference agent over agent space")
-	vectorStore := flag.String("vector-store", "/tmp/opencode/vectors.json", "vector database persistence path")
+	vectorStore := flag.String("vector-store", defaultKalshiHome()+"/data/vectors.json", "vector database persistence path")
 	vectorK := flag.Int("vector-k", 50, "number of kNN neighbors")
 	vectorMinEdge := flag.Float64("vector-min-edge", 0.04, "minimum edge for vector-derived signals")
 	vectorIndex := flag.String("vector-index", "hnsw", "vector index: hnsw (in-process HNSW) or exact (brute force)")
 	vectorCapacity := flag.Int("vector-capacity", 200000, "HNSW max elements")
 	vectorEFSearch := flag.Int("vector-ef-search", 256, "HNSW efSearch (higher = better recall, more latency)")
 	importLabels := flag.String("import-labels", "", "import labeled production markets (labels.ndjson) into a vector store")
-	importStore := flag.String("import-store", "/tmp/opencode/vectors_prod_labeled.json", "vector store path for --import-labels (separate from live store)")
+	importStore := flag.String("import-store", defaultKalshiHome()+"/data/vectors_prod_labeled.json", "vector store path for --import-labels (separate from live store)")
+	labelAudit := flag.Bool("label-audit", false, "audit vector store label quality (settled vs proxy) and compute honest Brier")
+	settleLabel := flag.Bool("settle-label", false, "pull /portfolio/settlements and stamp settled outcomes into the vector store")
+	showBalance := flag.Bool("balance", false, "print Kalshi account balance and portfolio value")
 	minLiq := flag.Float64("min-liq", 10, "schema: min liquidity score 0-100")
 	minDepth := flag.Int("min-depth", 100, "schema: min combined contract depth")
 	actionableOnly := flag.Bool("actionable", true, "schema: only GUARANTEED/ARB classes")
 	maxPerSeries := flag.Int("max-per-series", 5, "schema: cap results per series ladder")
-	schemaOut := flag.String("schema-out", "/tmp/opencode/schema.json", "schema mode output file")
+	schemaOut := flag.String("schema-out", defaultKalshiHome()+"/data/schema.json", "schema mode output file")
 	refreshFlag := flag.Bool("refresh", false, "ignore ticker cache")
 	baseURL := flag.String("base", "https://external-api.demo.kalshi.co/trade-api/v2", "API base URL")
 	keyID := flag.String("key", os.Getenv("KALSHI_API_KEY_ID"), "Kalshi API key ID (or set KALSHI_API_KEY_ID)")
@@ -337,7 +344,7 @@ func main() {
 	batch := flag.Int("batch", 100, "tickers per batch call")
 	minSize := flag.Float64("min-size", 5, "minimum combined book size to list")
 	topN := flag.Int("top", 30, "top N liquid markets")
-	jsonOut := flag.String("out", "/tmp/opencode/scan-go.json", "output file")
+	jsonOut := flag.String("out", defaultKalshiHome()+"/data/scan-go.json", "output file")
 	flag.Parse()
 
 	if handleHelpFlags(*helpShort, *helpLong, *helpAll) {
@@ -351,6 +358,24 @@ func main() {
 		return
 	}
 
+	// Label quality audit: report settled vs proxy split and honest Brier.
+	if *labelAudit {
+		runLabelAudit(*vectorStore)
+		return
+	}
+
+	// Pull real settlements from Kalshi and stamp outcomes into the store.
+	if *settleLabel {
+		runSettleLabel(*baseURL, *keyID, *keyPath, *vectorStore)
+		return
+	}
+
+	// Account balance check.
+	if *showBalance {
+		runBalance(*baseURL, *keyID, *keyPath)
+		return
+	}
+
 	// Vector inference implies the dual-agent runtime.
 	if *vectorInfer {
 		*dualAgentMode = true
@@ -359,24 +384,28 @@ func main() {
 	// Dual-agent prototype mode: research agent + execution agent over a shared AgentSpace.
 	if *dualAgentMode {
 		runDualAgentMode(dualAgentOpts{
-			baseURL:        *baseURL,
-			keyID:          *keyID,
-			keyPath:        *keyPath,
-			dryRun:         *agentDryRun,
-			duration:       *agentDuration,
-			spaceFile:      *agentSpaceFile,
-			tui:            *tuiEnabled,
-			targetFile:     *tickersFlag,
-			schemaTargets:  *schemaTargets,
-			maxOrderSize:   *maxOrderSize,
-			minEdge:        *execMinEdge,
-			vectorInfer:    *vectorInfer,
-			vectorStore:    *vectorStore,
-			vectorK:        *vectorK,
-			vectorMinEdge:  *vectorMinEdge,
-			vectorIndex:    *vectorIndex,
-			vectorCapacity: *vectorCapacity,
-			vectorEFSearch: *vectorEFSearch,
+			baseURL:         *baseURL,
+			keyID:           *keyID,
+			keyPath:         *keyPath,
+			dryRun:          *agentDryRun,
+			duration:        *agentDuration,
+			spaceFile:       *agentSpaceFile,
+			tui:             *tuiEnabled,
+			targetFile:      *tickersFlag,
+			schemaTargets:   *schemaTargets,
+			maxOrderSize:    *maxOrderSize,
+			minEdge:         *execMinEdge,
+			maxDailyLoss:    *maxDailyLoss,
+			maxResting:      *maxRestingOrders,
+			killAfterLosses: *killAfterLosses,
+			feeds:           *feedsOn,
+			vectorInfer:     *vectorInfer,
+			vectorStore:     *vectorStore,
+			vectorK:         *vectorK,
+			vectorMinEdge:   *vectorMinEdge,
+			vectorIndex:     *vectorIndex,
+			vectorCapacity:  *vectorCapacity,
+			vectorEFSearch:  *vectorEFSearch,
 		})
 		return
 	}

@@ -22,19 +22,35 @@ type ExecutionAgent struct {
 	maxResting   time.Duration
 	pollInterval time.Duration
 	stopCh       chan struct{}
+
+	// Risk controls (production safety layer).
+	maxDailyLoss      float64 // stop trading for the day once potential exposure exceeds this
+	dailyRiskUsed     float64 // potential loss exposure accrued today (fills)
+	dayStart          time.Time
+	maxRestingOrders  int // hard cap on concurrent resting orders
+	killAfterLosses   int // consecutive edge-collapse pulls before locking for the day
+	consecutiveLosses int
+	riskLocked        bool
+	riskLockReason    string
+	lastBalanceCheck  time.Time
+	lastBalance       *BalanceInfo
 }
 
 // NewExecutionAgent creates an orderbook parser and betting executor.
 func NewExecutionAgent(space *AgentSpace, client *Client, dryRun bool) *ExecutionAgent {
 	return &ExecutionAgent{
-		space:        space,
-		client:       client,
-		dryRun:       dryRun,
-		minEdge:      0.03, // 3 cents minimum profit edge
-		maxOrderSize: 10.0, // default max contracts per order
-		maxResting:   30 * time.Second,
-		pollInterval: 1 * time.Second,
-		stopCh:       make(chan struct{}),
+		space:            space,
+		client:           client,
+		dryRun:           dryRun,
+		minEdge:          0.03, // 3 cents minimum profit edge
+		maxOrderSize:     10.0, // default max contracts per order
+		maxResting:       30 * time.Second,
+		pollInterval:     1 * time.Second,
+		stopCh:           make(chan struct{}),
+		maxDailyLoss:     25.0,
+		dayStart:         time.Now().UTC(),
+		maxRestingOrders: 20,
+		killAfterLosses:  10,
 	}
 }
 
@@ -172,6 +188,48 @@ func priceToFP(p float64) string {
 
 // placeOrder submits a signed order to Kalshi (or simulates in dryRun).
 func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars float64, count float64, sig EnrichedSignal, edge float64) {
+	// --- Risk layer: enforced in dry-run too, so production behavior is exercised every day. ---
+
+	// Day rollover resets the exposure budget.
+	if now := time.Now().UTC(); now.Sub(ea.dayStart) >= 24*time.Hour {
+		ea.dayStart = now
+		ea.dailyRiskUsed = 0
+		ea.consecutiveLosses = 0
+		ea.riskLocked = false
+		ea.riskLockReason = ""
+	}
+
+	if ea.riskLocked {
+		fmt.Printf("[EXECUTOR][RISK] Trading locked: %s (order refused on %s)\n", ea.riskLockReason, ticker)
+		return
+	}
+
+	// Hard cap on concurrent resting orders.
+	if n := len(ea.space.GetActiveOrders()); n >= ea.maxRestingOrders {
+		fmt.Printf("[EXECUTOR][RISK] %d resting orders >= cap %d (order refused on %s)\n", n, ea.maxRestingOrders, ticker)
+		return
+	}
+
+	// Daily loss budget: potential worst-case loss of this order must fit.
+	potentialLoss := priceDollars * count // buying YES at p: lose p per contract
+	if contract == "no" {
+		potentialLoss = (1.0 - priceDollars) * count // buying NO: lose 1-p per contract
+	}
+	if ea.dailyRiskUsed+potentialLoss > ea.maxDailyLoss {
+		fmt.Printf("[EXECUTOR][RISK] Exposure %.2f + %.2f would exceed daily cap %.2f (order refused on %s)\n",
+			ea.dailyRiskUsed, potentialLoss, ea.maxDailyLoss, ticker)
+		return
+	}
+
+	// Live-mode balance sanity: never order more notional than the account holds.
+	if !ea.dryRun && ea.client != nil {
+		if bal, ok := ea.currentBalance(); ok && potentialLoss > bal.BalanceDollars*0.5 {
+			fmt.Printf("[EXECUTOR][RISK] Order exposure %.2f exceeds half of balance %.2f (refused on %s)\n",
+				potentialLoss, bal.BalanceDollars, ticker)
+			return
+		}
+	}
+
 	clientOrderID := fmt.Sprintf("hh_%d", time.Now().UnixNano()%1000000)
 	priceFP := priceToFP(priceDollars)
 
@@ -180,6 +238,7 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 
 	orderID := "sim_" + clientOrderID
 	status := "RESTING"
+	fillCount := 0.0
 
 	if !ea.dryRun && ea.client != nil {
 		req := OrderRequest{
@@ -196,12 +255,22 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 			return
 		}
 		orderID = res.OrderID
+		fillCount = res.FillCount
 		if res.FillCount >= count {
 			status = "FILLED"
 		}
 		fmt.Printf("[EXECUTOR] LIVE ORDER SUCCESS: ID=%s Fills=%.0f Status=%s\n", orderID, res.FillCount, status)
 	} else {
 		fmt.Printf("[EXECUTOR] [DRY-RUN SIMULATED ORDER] Placed %s on %s at %s\n", side, ticker, priceFP)
+	}
+
+	// Filled exposure accrues against the daily loss budget immediately.
+	if fillCount > 0 {
+		filledLoss := priceDollars * fillCount
+		if contract == "no" {
+			filledLoss = (1.0 - priceDollars) * fillCount
+		}
+		ea.dailyRiskUsed += filledLoss
 	}
 
 	managed := &ManagedOrder{
@@ -214,12 +283,27 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 		PriceDollars:   priceDollars,
 		Count:          count,
 		RemainingCount: count,
+		FillCount:      fillCount,
 		Status:         status,
 		SignalAtEntry:  sig,
 		EntryEdge:      edge,
 	}
 	ea.space.TrackOrder(managed)
 	_ = ea.space.SaveToFile()
+}
+
+// currentBalance returns the cached account balance, refreshing at most every 30s.
+func (ea *ExecutionAgent) currentBalance() (*BalanceInfo, bool) {
+	if time.Since(ea.lastBalanceCheck) < 30*time.Second && ea.lastBalance != nil {
+		return ea.lastBalance, true
+	}
+	bal, err := ea.client.GetBalance()
+	if err != nil {
+		return nil, false
+	}
+	ea.lastBalanceCheck = time.Now()
+	ea.lastBalance = bal
+	return bal, true
 }
 
 // manageRestingOrders actively audits in-flight bets and pulls them if the thesis fails.
@@ -229,6 +313,14 @@ func (ea *ExecutionAgent) manageRestingOrders() {
 
 	for _, order := range active {
 		sig, hasSig := ea.space.GetSignal(order.Ticker)
+
+		// Condition 0: stale signal sweep. If research no longer has a live,
+		// tradeable view of this market (expired, neutral, or vanished), the
+		// thesis is gone: pull immediately.
+		if !hasSig || (sig.Action != ActionActive && sig.Action != ActionPull) {
+			ea.cancelAndPull(order, "Signal stale/expired: no live tradeable thesis")
+			continue
+		}
 
 		// Condition 1: Research Agent explicitly marked PULL
 		if hasSig && sig.Action == ActionPull {
@@ -246,8 +338,16 @@ func (ea *ExecutionAgent) manageRestingOrders() {
 			}
 			if currentEdge <= 0.005 {
 				ea.cancelAndPull(order, fmt.Sprintf("Edge collapsed from +%.1f%% down to %+.1f%%", order.EntryEdge*100, currentEdge*100))
+				ea.consecutiveLosses++
+				if ea.killAfterLosses > 0 && ea.consecutiveLosses >= ea.killAfterLosses {
+					ea.riskLocked = true
+					ea.riskLockReason = fmt.Sprintf("kill switch: %d consecutive edge-collapse pulls", ea.consecutiveLosses)
+					fmt.Printf("[EXECUTOR][RISK] %s\n", ea.riskLockReason)
+				}
 				continue
 			}
+			// Healthy edge: reset the consecutive-loss streak.
+			ea.consecutiveLosses = 0
 		}
 
 		// Condition 3: Resting time expired without fill

@@ -10,24 +10,28 @@ import (
 
 // dualAgentOpts carries dual-agent mode configuration from main.
 type dualAgentOpts struct {
-	baseURL        string
-	keyID          string
-	keyPath        string
-	dryRun         bool
-	duration       time.Duration
-	spaceFile      string
-	targetFile     string
-	schemaTargets  string
-	maxOrderSize   float64
-	minEdge        float64
-	tui            bool
-	vectorInfer    bool
-	vectorStore    string
-	vectorK        int
-	vectorMinEdge  float64
-	vectorIndex    string
-	vectorCapacity int
-	vectorEFSearch int
+	baseURL         string
+	keyID           string
+	keyPath         string
+	dryRun          bool
+	duration        time.Duration
+	spaceFile       string
+	targetFile      string
+	schemaTargets   string
+	maxOrderSize    float64
+	minEdge         float64
+	maxDailyLoss    float64
+	maxResting      int
+	killAfterLosses int
+	feeds           bool
+	tui             bool
+	vectorInfer     bool
+	vectorStore     string
+	vectorK         int
+	vectorMinEdge   float64
+	vectorIndex     string
+	vectorCapacity  int
+	vectorEFSearch  int
 }
 
 // defaultTargets returns a prototype target set spanning every verified free feed.
@@ -161,6 +165,11 @@ func runDualAgentMode(o dualAgentOpts) {
 		fmt.Fprintln(os.Stderr, "load targets:", err)
 		os.Exit(1)
 	}
+	// Verified live-feed targets (crypto spot, weather, FX) ride alongside
+	// schema-derived markets so research has real external data, not just books.
+	if o.feeds {
+		targets = append(targets, defaultTargets()...)
+	}
 	// fmt.Printf(...)
 
 	executor := NewExecutionAgent(space, client, o.dryRun)
@@ -169,6 +178,15 @@ func runDualAgentMode(o dualAgentOpts) {
 	}
 	if o.minEdge > 0 {
 		executor.minEdge = o.minEdge
+	}
+	if o.maxDailyLoss > 0 {
+		executor.maxDailyLoss = o.maxDailyLoss
+	}
+	if o.maxResting > 0 {
+		executor.maxRestingOrders = o.maxResting
+	}
+	if o.killAfterLosses > 0 {
+		executor.killAfterLosses = o.killAfterLosses
 	}
 
 	researcher := NewResearchAgent(space, client, 2*time.Second)

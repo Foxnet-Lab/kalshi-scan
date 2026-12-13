@@ -167,9 +167,11 @@ func (t *TUI) render() {
 
 	brier, held := t.cachedBrier, t.cachedHeld
 	if t.store != nil {
-		// Brier is expensive (O(n²)); refresh it no more than once per minute.
-		if time.Since(t.lastBrierUpdate) >= time.Minute {
-			brier, held = BrierScore(t.store)
+		// Honest number: full-history walk-forward Brier computed ONCE at startup
+		// (O(n^2), several seconds) and cached. The capped rolling metric is
+		// misleadingly optimistic (near-settlement snapshots), so we show truth.
+		if t.lastBrierUpdate.IsZero() {
+			brier, held = brierUncapped(t.store)
 			t.cachedBrier, t.cachedHeld = brier, held
 			t.lastBrierUpdate = time.Now()
 		}
