@@ -108,6 +108,24 @@ type AgentAuditEntry struct {
 	Details   string    `json:"details"`
 }
 
+// auditLogWindow caps the shared-space context trail. Every signal/book/order
+// event appends an entry, so without a cap the log (and the autosaved
+// agent_space.json) grows without bound and eventually swamps the file.
+// Sliding window: keep only the most recent auditLogWindow entries.
+const auditLogWindow = 200_000
+
+// appendAuditLocked appends an entry under the caller's lock, enforcing the
+// sliding window. Callers must hold s.mu. The window is maintained in O(1):
+// once past the cap we reslice to the newest auditLogWindow entries (no copy),
+// so a hot engine never pays O(n) per event and the visible log stays exactly
+// capped at auditLogWindow.
+func (s *AgentSpace) appendAuditLocked(entry AgentAuditEntry) {
+	s.auditLog = append(s.auditLog, entry)
+	if n := len(s.auditLog); n > auditLogWindow {
+		s.auditLog = s.auditLog[n-auditLogWindow:]
+	}
+}
+
 // ---------- AgentSpace (The Common Agent Space) ----------
 
 // AgentSpace provides synchronized, thread-safe memory & IPC between agents.
@@ -207,6 +225,12 @@ func (s *AgentSpace) loadFromBytes(data []byte) {
 	}
 	if len(disk.Audit) > 0 {
 		s.auditLog = append(s.auditLog, disk.Audit...)
+		if n := len(s.auditLog); n > auditLogWindow {
+			drop := n - auditLogWindow
+			kept := make([]AgentAuditEntry, auditLogWindow)
+			copy(kept, s.auditLog[drop:])
+			s.auditLog = kept
+		}
 	}
 	if disk.Ledger != nil && !disk.Ledger.SessionStart.IsZero() {
 		s.ledger = *disk.Ledger
@@ -259,7 +283,7 @@ func (s *AgentSpace) PublishSignal(sig EnrichedSignal) {
 		Ticker:    sig.Ticker,
 		Details:   fmt.Sprintf("TrueProb=%.3f Conf=%.2f Target=%s EdgeReq=%.2f | %s", sig.TrueProbYES, sig.Confidence, sig.TargetSide, sig.MinEdge, sig.Rationale),
 	}
-	s.auditLog = append(s.auditLog, audit)
+	s.appendAuditLocked(audit)
 
 	evType := EventSignalUpdated
 	if sig.Action == ActionPull {
@@ -294,7 +318,7 @@ func (s *AgentSpace) PullSignal(ticker string, reason string) {
 		Ticker:    ticker,
 		Details:   fmt.Sprintf("Pull triggered: %s", reason),
 	}
-	s.auditLog = append(s.auditLog, audit)
+	s.appendAuditLocked(audit)
 
 	s.broadcastLocked(AgentEvent{
 		Type:      EventSignalPull,
@@ -377,7 +401,7 @@ func (s *AgentSpace) TrackOrder(order *ManagedOrder) {
 		Ticker:    order.Ticker,
 		Details:   fmt.Sprintf("Side=%s Price=%dc Count=%.0f ID=%s Status=%s", order.Side, order.PriceCents, order.Count, order.OrderID, order.Status),
 	}
-	s.auditLog = append(s.auditLog, audit)
+	s.appendAuditLocked(audit)
 
 	s.broadcastLocked(AgentEvent{
 		Type:      EventOrderPlaced,
@@ -417,7 +441,7 @@ func (s *AgentSpace) UpdateOrderStatus(orderID string, status string, fillCount 
 		Ticker:    order.Ticker,
 		Details:   fmt.Sprintf("ID=%s Fills=%.0f Rem=%.0f", order.OrderID, order.FillCount, order.RemainingCount),
 	}
-	s.auditLog = append(s.auditLog, audit)
+	s.appendAuditLocked(audit)
 
 	s.broadcastLocked(AgentEvent{
 		Type:      evType,

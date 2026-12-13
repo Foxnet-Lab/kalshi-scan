@@ -308,12 +308,10 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		inner = 30
 	}
 
-	// Label column: fixed width so all rows align, ~14 chars.
-	labelW := 12
-	if inner < 60 {
-		labelW = 10
-	}
-	textW := inner - labelW - 1 // gap between label column and text
+	// Label column: fixed width so all rows align. Longest label is
+	// "[SETTLE-ALARM]" (13 chars); pad to 14.
+	labelW := 14
+	textW := inner - labelW - 2 // gap between label column and text
 
 	// Height budget: title + page row + 5 bands must fit the pane.
 	rows := []string{title, pageRow, ""}
@@ -329,7 +327,7 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		cl := byRow[row]
 		label := agentRowLabel(padCell("["+row+"]", labelW))
 		if len(cl) == 0 {
-			rows = append(rows, label+padCell("", textW)+"  (no output yet)")
+			rows = append(rows, label+" "+(tokyoInactive.Render("no output yet")))
 			continue
 		}
 		// Collect the newest bandLines lines of this agent, newest first, each
