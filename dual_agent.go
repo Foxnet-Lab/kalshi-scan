@@ -28,6 +28,7 @@ type dualAgentOpts struct {
 	geminiPoll      time.Duration
 	geminiGrounding bool
 	geminiVerbose   bool
+	geminiVerLvl    float64
 	wsBooks         bool
 	tui             bool
 	vectorInfer     bool
@@ -277,6 +278,7 @@ func runDualAgentMode(o dualAgentOpts) {
 			pollEvery:   o.geminiPoll,
 			grounding:   o.geminiGrounding,
 			minVerifier: 0.45,
+			verifierLvl: o.geminiVerLvl,
 			verbose:     o.geminiVerbose,
 		})
 		if err != nil {

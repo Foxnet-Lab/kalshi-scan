@@ -426,7 +426,8 @@ func main() {
 	geminiKey := flag.String("gemini-key", os.Getenv("GEMINI_API_KEY"), "AI Studio key for the primary Gemini research pipeline (enables it)")
 	geminiPoll := flag.Duration("gemini-poll", 20*time.Second, "Gemini researcher poll interval")
 	geminiGrounding := flag.Bool("gemini-grounding", false, "enable Google Search grounding on Gemini research calls")
-	geminiVerbose := flag.Bool("gemini-verbose", false, "log every Gemini research result to stdout")
+	geminiVerbose := flag.Bool("gemini-verbose", false, "log every Gemini research result to stderr")
+	geminiVerLvl := flag.Float64("gemini-verifier-level", 3.0, "Gemini Decision-1 rubric level (0-4) required for research agreement; NO-side uses 4-level")
 	wsBooks := flag.Bool("ws-books", true, "dual-agent: stream live orderbooks over WebSocket instead of REST polling")
 	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
 	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")
@@ -522,6 +523,7 @@ func main() {
 			geminiPoll:      *geminiPoll,
 			geminiGrounding: *geminiGrounding,
 			geminiVerbose:   *geminiVerbose,
+			geminiVerLvl:    *geminiVerLvl,
 			wsBooks:         *wsBooks,
 			vectorInfer:     *vectorInfer,
 			vectorStore:     *vectorStore,

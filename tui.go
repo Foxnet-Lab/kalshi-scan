@@ -204,10 +204,31 @@ func (t *TUI) render() {
 		}{keys[i], sig[keys[i]]})
 	}
 
+	// Gemini Research panel: every gemini-verified signal with its verifier
+	// trail, most confident first.
+	var geminiSigs []struct {
+		Ticker string
+		S      EnrichedSignal
+	}
+	for k, v := range sig {
+		if v.Source == "gemini-verified" {
+			geminiSigs = append(geminiSigs, struct {
+				Ticker string
+				S      EnrichedSignal
+			}{k, v})
+		}
+	}
+	sort.Slice(geminiSigs, func(i, j int) bool {
+		return geminiSigs[i].S.VerifierConf > geminiSigs[j].S.VerifierConf
+	})
+	if len(geminiSigs) > 6 {
+		geminiSigs = geminiSigs[:6]
+	}
+
 	tail := make([]AgentEvent, len(t.tail))
 	copy(tail, t.tail)
 
-	out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, tail)
+	out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail)
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode,
 	// no Lipgloss-dependent cursor arithmetic, no blank GetSize branch.

@@ -60,6 +60,9 @@ var (
 func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int, placed, pulled, filled int, resting, cxl, filledOrders int, storeCount int, brier float64, held int, topSigs []struct {
 	Ticker string
 	S      EnrichedSignal
+}, geminiSigs []struct {
+	Ticker string
+	S      EnrichedSignal
 }, tail []AgentEvent) string {
 	title := tokyoHeader.Render("KALSHI HIGH-FREQUENCY TRADING ENGINE")
 
@@ -89,6 +92,23 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 				}
 				line += fmt.Sprintf("  V=%.2f/4 C=%.2f%s", s.VerifierLevel, s.VerifierConf, ground)
 			}
+			rows = append(rows, line)
+		}
+	}
+
+	if len(geminiSigs) > 0 {
+		rows = append(rows, "", tokyoSubHeader.Render("── Gemini Research ─────────────────────────────────────"))
+		for _, ts := range geminiSigs {
+			s := ts.S
+			badge := tokyoActive.Render("ACTIVE")
+			if s.Action != ActionActive {
+				badge = tokyoInactive.Render(string(s.Action))
+			}
+			ground := " "
+			if s.GroundingUsed {
+				ground = " 🌐"
+			}
+			line := fmt.Sprintf("  %-26s p=%.3f V=%.2f/4 c=%.2f %s%s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.VerifierLevel, s.VerifierConf, badge, ground)
 			rows = append(rows, line)
 		}
 	}
