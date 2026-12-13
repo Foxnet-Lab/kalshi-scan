@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +64,47 @@ func NewClient(cfg Config) (*Client, error) {
 
 // authedGet performs a rate-limited, signed GET.
 func (c *Client) authedGet(path string, params url.Values) ([]byte, error) {
+	return c.authedGetN(path, params, 3)
+}
+
+// authedGetN is authedGet with explicit 429/5xx backoff. The API rate-limits
+// independently of our local token bucket, so on 429 we pause (5s * attempt)
+// and retry instead of failing the whole sweep.
+func (c *Client) authedGetN(path string, params url.Values, attempts int) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		body, err := c.authedGetOnce(path, params)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if isRateLimited(err) {
+			backoff := time.Duration(3+attempt*3) * time.Second
+			fmt.Fprintf(os.Stderr, "authedGet %s rate-limited: %v; backing off %v\n", path, shortErr(err), backoff)
+			time.Sleep(backoff)
+			continue
+		}
+		// Transient network errors: retry once after a shorter pause.
+		time.Sleep(time.Duration(attempt+1) * time.Second)
+	}
+	return nil, lastErr
+}
+
+func isRateLimited(err error) bool {
+	return strings.Contains(err.Error(), "429")
+}
+
+func shortErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if len(err.Error()) > 120 {
+		return err.Error()[:120]
+	}
+	return err.Error()
+}
+
+func (c *Client) authedGetOnce(path string, params url.Values) ([]byte, error) {
 	if !c.tb.Take(c.cfg.TokenCost, 30*time.Second) {
 		return nil, fmt.Errorf("rate limit: timed out waiting for tokens")
 	}
@@ -113,7 +155,14 @@ func truncate(s string, n int) string {
 // ---------- market list ----------
 
 type Market struct {
-	Ticker string `json:"ticker"`
+	Ticker    string `json:"ticker"`
+	Status    string `json:"status"`
+	CloseTime string `json:"close_time"`
+	Volume24h string `json:"volume_24h_fp"`
+	Volume    string `json:"volume_fp"`
+	YesBid    string `json:"yes_bid_dollars"`
+	YesAsk    string `json:"yes_ask_dollars"`
+	Rules     string `json:"rules_primary"`
 }
 
 type MarketsResp struct {
@@ -121,7 +170,10 @@ type MarketsResp struct {
 	Markets []Market `json:"markets"`
 }
 
-// gatherTickers walks the cursor chain. Cache to disk for fast re-scans.
+// gatherTickers walks the cursor chain with 1000-market pages, keeping only
+// markets with any 24h volume (the traded set). The board has millions of
+// zero-volume stubs; skipping them at gather time makes the sweep O(traded)
+// instead of O(entire board). Cache to disk for fast re-scans.
 func (c *Client) gatherTickers(cachePath string, refresh bool) ([]string, error) {
 	if !refresh {
 		if data, err := os.ReadFile(cachePath); err == nil {
@@ -136,35 +188,74 @@ func (c *Client) gatherTickers(cachePath string, refresh bool) ([]string, error)
 	var tickers []string
 	seen := map[string]bool{}
 	cursor := ""
+	page := 0
+	kept := 0
+	skipped := 0
+	t0 := time.Now()
 	for {
+		page++
 		params := url.Values{}
-		params.Set("limit", "200")
+		params.Set("limit", "1000")
 		params.Set("status", "open")
 		if cursor != "" {
 			params.Set("cursor", cursor)
 		}
-		body, err := c.authedGet("/markets", params)
+		var body []byte
+		var err error
+		for attempt := 0; attempt < 4; attempt++ {
+			body, err = c.authedGet("/markets", params)
+			if err == nil {
+				break
+			}
+			fmt.Fprintf(os.Stderr, "gather page %d attempt %d: %v\n", page, attempt+1, err)
+			time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
+		}
 		if err != nil {
-			return nil, err
+			return tickers, fmt.Errorf("gather page: %w", err)
 		}
 		var mr MarketsResp
 		if err := json.Unmarshal(body, &mr); err != nil {
-			return nil, err
+			return tickers, err
 		}
 		for _, m := range mr.Markets {
-			if !seen[m.Ticker] {
-				seen[m.Ticker] = true
-				tickers = append(tickers, m.Ticker)
+			if seen[m.Ticker] {
+				continue
 			}
+			seen[m.Ticker] = true
+			if !marketTraded(m) {
+				skipped++
+				continue
+			}
+			tickers = append(tickers, m.Ticker)
+			kept++
+		}
+		if page%50 == 0 {
+			fmt.Fprintf(os.Stderr, "gather page %d: kept %d / skipped %d (%s elapsed)\n", page, kept, skipped, time.Since(t0).Round(time.Second))
 		}
 		if mr.Cursor == "" {
 			break
 		}
 		cursor = mr.Cursor
 	}
-	json.Marshal(tickers)
 	os.WriteFile(cachePath, mustJSON(tickers), 0644)
+	fmt.Printf("gathered %d traded open markets (%d stubs skipped) in %s\n", len(tickers), skipped, time.Since(t0).Round(time.Second))
 	return tickers, nil
+}
+
+// marketTraded reports whether a listed market has any 24h volume or a live
+// quote — i.e. it actually traded, versus being a zero-volume stub. The quote
+// fields arrive as fixed-point strings like "0.0000", so parse-numeric.
+func marketTraded(m Market) bool {
+	if f, err := strconv.ParseFloat(m.Volume24h, 64); err == nil && f > 0 {
+		return true
+	}
+	if f, err := strconv.ParseFloat(m.YesBid, 64); err == nil && f > 0 {
+		return true
+	}
+	if f, err := strconv.ParseFloat(m.YesAsk, 64); err == nil && f > 0 {
+		return true
+	}
+	return false
 }
 
 // ---------- orderbook batch ----------
@@ -751,7 +842,7 @@ type schemaOpts struct {
 // runSchemaMode: full sweep -> classify every book -> narrow to ranked action list.
 func runSchemaMode(client *Client, o schemaOpts) {
 	t0 := time.Now()
-	tickers, err := client.gatherTickers("/tmp/opencode/tickers.json", o.refresh)
+	tickers, err := client.gatherTickers(defaultKalshiHome()+"/data/tickers.json", o.refresh)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gather:", err)
 		os.Exit(1)
