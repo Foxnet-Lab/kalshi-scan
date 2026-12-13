@@ -142,12 +142,21 @@ func (o *openRouterClient) chat(ctx context.Context, model, system, user string,
 	return cr.Choices[0].Message.Content, nil
 }
 
-// chatWithFallback sends the prompt to primaryModel on OpenRouter BYOK. On a
-// rate limit (402/429), server error, timeout, or connection drop it backs off
-// exponentially and ALTERNATES to freeModel (the OpenRouter free model
-// router), then back to primary, until it succeeds or the context ends.
-// Returns the text along with whichever model actually served it.
+// chatWithFallback sends the prompt through the OpenRouter BYOK connection,
+// walking the whole free-model pool on failure: try primaryModel, then on rate
+// limit / server error / timeout alternate to freeModel and the broader free
+// chat pool (see freeChatPool), with exponential backoff, until success or the
+// context ends. Hard errors (auth/bad model) return immediately. Returns the
+// text plus the model that actually served it.
 func (o *openRouterClient) chatWithFallback(ctx context.Context, primaryModel, freeModel, system, user string, maxTokens int, jsonMode bool) (string, string, error) {
+	return o.chatWithRouter(ctx, primaryModel, freeModel, nil, system, user, maxTokens, jsonMode)
+}
+
+// chatWithRouter is chatWithFallback backed by a freeModelRouter: when given,
+// transient failures cause a hop to the next healthy free-pool model (with
+// cooldown marking), so the free model router actually routes across the whole
+// catalog instead of just alternating one fallback.
+func (o *openRouterClient) chatWithRouter(ctx context.Context, primaryModel, freeModel string, router *freeModelRouter, system, user string, maxTokens int, jsonMode bool) (string, string, error) {
 	model := primaryModel
 	delay := time.Second
 	jsonEnabled := jsonMode
@@ -174,7 +183,12 @@ func (o *openRouterClient) chatWithFallback(ctx context.Context, primaryModel, f
 			return "", model, err
 		}
 
-		// Transient: exponential backoff, alternate primary <-> free router.
+		// Cooldown the failing model so the router skips it on future calls.
+		if router != nil {
+			router.cooldown(model, 3*time.Minute)
+		}
+
+		// Transient: exponential backoff, hop to the next free model.
 		select {
 		case <-ctx.Done():
 			return "", model, ctx.Err()
@@ -184,12 +198,32 @@ func (o *openRouterClient) chatWithFallback(ctx context.Context, primaryModel, f
 		if delay > orMaxBackoff {
 			delay = orMaxBackoff
 		}
+
+		// Prefer the configured single fallback first, then the router pool.
 		if freeModel != "" {
 			if model == primaryModel {
 				model = freeModel
 			} else {
 				model = primaryModel
 			}
+			continue
+		}
+		if router != nil {
+			pool := router.researchPool()
+			// pick the next healthy model different from current
+			next := model
+			for _, cand := range pool {
+				if cand == model || !router.healthy(cand) {
+					continue
+				}
+				next = cand
+				break
+			}
+			if next == model {
+				// everything cooled or only this left: retry same model
+				next = pool[0]
+			}
+			model = next
 		}
 	}
 	return "", primaryModel, fmt.Errorf("openrouter retries exhausted: %w", lastErr)
@@ -277,9 +311,16 @@ type orDecisionResponse struct {
 // network) retry with exponential backoff; hard failures (auth, model
 // unavailable, malformed request) return immediately so callers can switch to
 // the gemma verifier fallback.
+// decide scores against google/gemini-decision-1 (BYOK).
 func (o *openRouterClient) decide(ctx context.Context, state string, questions map[string]orDecisionQuestion) (float64, float64, error) {
+	return o.decideModel(ctx, "google/gemini-decision-1", state, questions)
+}
+
+// decideModel scores one question with any decisions-endpoint model (Gemini
+// Decision-1 or a free decider like perplexity/pplx-decider-v1.3:free).
+func (o *openRouterClient) decideModel(ctx context.Context, model, state string, questions map[string]orDecisionQuestion) (float64, float64, error) {
 	body, err := json.Marshal(orDecisionRequest{
-		Model:     "google/gemini-decision-1",
+		Model:     model,
 		State:     state,
 		Questions: questions,
 	})

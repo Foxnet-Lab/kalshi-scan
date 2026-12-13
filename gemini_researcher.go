@@ -30,6 +30,7 @@ type geminiResearcher struct {
 	kclient           *Client // Kalshi trade client for market metadata lookups
 	apiKey            string
 	or                *openRouterClient // OpenRouter BYOK transport (nil = legacy genai)
+	fr                *freeModelRouter  // free model router (nil = single fallback)
 	researcherModel   string
 	communicatorModel string
 	orFreeBackup      bool // alternate to the :free model router on rate limits/drops
@@ -50,9 +51,10 @@ type geminiResearcher struct {
 type geminiOpts struct {
 	apiKey            string
 	openrouterKey     string
-	researcherModel   string // openrouter gemma model for the researcher role
-	communicatorModel string // openrouter gemma model for the communicator role
-	orFreeBackup      bool   // fall back to the :free router on rate limits/drops
+	researcherModel   string           // openrouter gemma model for the researcher role
+	communicatorModel string           // openrouter gemma model for the communicator role
+	orFreeBackup      bool             // fall back to the :free router on rate limits/drops
+	fr                *freeModelRouter // shared free-model router (nil = single fallback)
 	kclient           *Client
 	pollEvery         time.Duration
 	grounding         bool
@@ -97,6 +99,7 @@ func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, er
 		researcherModel:   o.researcherModel,
 		communicatorModel: o.communicatorModel,
 		orFreeBackup:      o.orFreeBackup,
+		fr:                o.fr,
 		pollEvery:         o.pollEvery,
 		grounding:         o.grounding,
 		minVerifier:       o.minVerifier,
@@ -368,7 +371,7 @@ func (r *geminiResearcher) generate(ctx context.Context, model, prompt string, p
 		if r.orFreeBackup {
 			free = model + freeSuffix
 		}
-		text, used, err := r.or.chatWithFallback(ctx, model, free, "", prompt, 220, false)
+		text, used, err := r.or.chatWithRouter(ctx, model, free, r.fr, "", prompt, 220, false)
 		if err != nil {
 			return researchResultLite{model: model}, err
 		}
@@ -414,10 +417,20 @@ func (r *geminiResearcher) verify(ctx context.Context, ticker string, book BookS
 				Instructions: "Score how confident the market resolves YES. 0=NO certain, 4=YES certain.",
 			},
 		}
+		// Primary: Gemini Decision-1 (BYOK). On a transient failure, run the
+		// free decider pool (Perplexity Decider / LingDT) as the router.
 		if lvl, conf, err := r.or.decide(ctx, state, qs); err == nil {
 			return verifyLite{Level: lvl, Confidence: conf}, nil
 		} else if r.verbose {
-			fmt.Fprintf(os.Stderr, "[GEMINI-VERIFY] Decision-1 via OpenRouter unavailable (%v); gemma verifier fallback\n", err)
+			fmt.Fprintf(os.Stderr, "[GEMINI-VERIFY] Decision-1 via OpenRouter unavailable (%v); free decider pool\n", err)
+		}
+		for _, dm := range freeDecisionPool {
+			if lvl, conf, err := r.or.decideModel(ctx, dm, state, qs); err == nil {
+				if r.verbose {
+					fmt.Fprintf(os.Stderr, "[GEMINI-VERIFY] %s level=%.2f conf=%.2f\n", ticker, lvl, conf)
+				}
+				return verifyLite{Level: lvl, Confidence: conf}, nil
+			}
 		}
 		return r.verifyViaOR(ctx, ticker, book, prob)
 	}
@@ -487,7 +500,7 @@ func (r *geminiResearcher) verifyViaOR(ctx context.Context, ticker string, book 
 	if r.orFreeBackup {
 		free = r.communicatorModel + freeSuffix
 	}
-	raw, used, err := r.or.chatWithFallback(ctx, r.communicatorModel, free, system, prompt, 48, true)
+	raw, used, err := r.or.chatWithRouter(ctx, r.communicatorModel, free, r.fr, system, prompt, 48, true)
 	if err != nil {
 		return verifyLite{}, err
 	}
@@ -549,7 +562,7 @@ func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prom
 		system := "You are a strict structured-output model. Reply with ONLY a JSON object matching " +
 			`{"probability": <0..1>, "side": "yes"|"no", "confidence": <0..1>, "note": "<one sentence>"}. ` +
 			"No markdown, no prose outside the object."
-		raw, used, err := r.or.chatWithFallback(ctx, r.communicatorModel, free, system, prompt, 128, true)
+		raw, used, err := r.or.chatWithRouter(ctx, r.communicatorModel, free, r.fr, system, prompt, 128, true)
 		if err != nil {
 			return researchEstimate{}, err
 		}

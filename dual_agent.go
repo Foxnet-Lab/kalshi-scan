@@ -353,6 +353,7 @@ func runDualAgentMode(o dualAgentOpts) {
 			researcherModel:   o.orResearcher,
 			communicatorModel: o.orCommunicator,
 			orFreeBackup:      o.orFreeBackup,
+			fr:                NewFreeModelRouter(), // routes across ALL free models on rate limits
 			kclient:           client,
 			pollEvery:         o.geminiPoll,
 			grounding:         o.geminiGrounding,
