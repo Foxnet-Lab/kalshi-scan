@@ -62,6 +62,19 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		enabled: enabled,
 		fd:      int(os.Stdout.Fd()),
 	}
+	// Resume order-activity counters from restored state so a restart does not
+	// zero the dashboard totals (placed/filled/pulled reflect real history).
+	for _, o := range space.GetAllOrders() {
+		switch o.Status {
+		case "RESTING", "PULLING", "FILLED", "PARTIAL":
+			t.placed++
+		case "CANCELLED":
+			t.pulled++
+		}
+		if o.Status == "FILLED" || o.Status == "PARTIAL" {
+			t.filled++
+		}
+	}
 	if enabled {
 		// tmux presents a real TTY; do not require MakeRaw to enable the dashboard.
 		// Remote tmux sessions often report terminal=false but still accept frames.

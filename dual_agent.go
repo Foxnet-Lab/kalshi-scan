@@ -405,6 +405,23 @@ func runDualAgentMode(o dualAgentOpts) {
 		go proxySchemaReload(ctx, o.schemaTargets, targets, researcher, wsHub)
 	}
 
+	// Durable space: persist orders/signals/ledger every 15s so a restart
+	// resumes the dashboard (counters, resting orders) instead of resetting.
+	go func() {
+		tk := time.NewTicker(15 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if err := space.SaveToFile(); err != nil {
+					fmt.Fprintln(os.Stderr, "space autosave:", err)
+				}
+			}
+		}
+	}()
+
 	// The executor reads books from the buffered WS stream first.
 	executor.wsHub = wsHub
 

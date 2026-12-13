@@ -148,7 +148,7 @@ type Ledger struct {
 
 // NewAgentSpace creates a new shared agent space.
 func NewAgentSpace(stateFilePath string) *AgentSpace {
-	return &AgentSpace{
+	s := &AgentSpace{
 		signals:      make(map[string]EnrichedSignal),
 		books:        make(map[string]BookSnapshot),
 		orders:       make(map[string]*ManagedOrder),
@@ -157,6 +157,61 @@ func NewAgentSpace(stateFilePath string) *AgentSpace {
 		subscribers:  make([]chan AgentEvent, 0, 16),
 		filePath:     stateFilePath,
 	}
+	// Restore durable state (orders, signals, ledger, observations) so a
+	// restart resumes the dashboard: resting orders are re-imported from the
+	// exchange by the executor's reconcile, but the space itself is the
+	// source of truth for what the engine already knows.
+	if stateFilePath != "" {
+		if data, err := os.ReadFile(stateFilePath); err == nil && len(data) > 0 {
+			s.loadFromBytes(data)
+		}
+	}
+	return s
+}
+
+// loadFromBytes restores persisted state into the space. Never fails hard: a
+// torn/partial file just leaves the space empty (executor will re-discover).
+func (s *AgentSpace) loadFromBytes(data []byte) {
+	var disk struct {
+		Signals      map[string]EnrichedSignal  `json:"signals"`
+		Books        map[string]BookSnapshot    `json:"books"`
+		Orders       map[string]*ManagedOrder   `json:"orders"`
+		Observations map[string]FeedObservation `json:"observations"`
+		Audit        []AgentAuditEntry          `json:"audit_log"`
+		Ledger       *Ledger                    `json:"ledger"`
+	}
+	if err := json.Unmarshal(data, &disk); err != nil {
+		return
+	}
+	s.mu.Lock()
+	if len(disk.Signals) > 0 {
+		for k, v := range disk.Signals {
+			s.signals[k] = v
+		}
+	}
+	if len(disk.Books) > 0 {
+		for k, v := range disk.Books {
+			s.books[k] = v
+		}
+	}
+	for k, v := range disk.Orders {
+		if v == nil {
+			continue
+		}
+		s.orders[k] = v
+	}
+	if len(disk.Observations) > 0 {
+		for k, v := range disk.Observations {
+			s.observations[k] = v
+		}
+	}
+	if len(disk.Audit) > 0 {
+		s.auditLog = append(s.auditLog, disk.Audit...)
+	}
+	if disk.Ledger != nil && !disk.Ledger.SessionStart.IsZero() {
+		s.ledger = *disk.Ledger
+	}
+	s.mu.Unlock()
 }
 
 // SetObservation writes a normalized external feed observation into the shared space.
@@ -385,6 +440,18 @@ func (s *AgentSpace) GetActiveOrders() []*ManagedOrder {
 	return out
 }
 
+// GetAllOrders returns every tracked order (any status). Used by reconcile to
+// decide which exchange orders are already known vs. need importing.
+func (s *AgentSpace) GetAllOrders() []*ManagedOrder {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*ManagedOrder, 0, len(s.orders))
+	for _, o := range s.orders {
+		out = append(out, o)
+	}
+	return out
+}
+
 // GetActiveOrdersForTicker returns active orders specifically for a given ticker.
 func (s *AgentSpace) GetActiveOrdersForTicker(ticker string) []*ManagedOrder {
 	s.mu.RLock()
@@ -513,6 +580,7 @@ func (s *AgentSpace) Snapshot() map[string]any {
 		"orders":       ordersCopy,
 		"observations": obsCopy,
 		"audit_log":    auditCopy,
+		"ledger":       s.ledger,
 		"updated":      time.Now().UTC().Format(time.RFC3339),
 	}
 }

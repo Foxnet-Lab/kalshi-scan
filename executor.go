@@ -147,6 +147,31 @@ func (ea *ExecutionAgent) reconcile() {
 		exchangeResting[o.OrderID] = o
 	}
 
+	// Import resting orders that exist on the exchange but are unknown to the
+	// space (e.g. placed before a restart). Without this the dashboard shows
+	// zero resting orders after every relaunch even though bets are live.
+	known := map[string]bool{}
+	for _, order := range ea.space.GetAllOrders() {
+		known[order.OrderID] = true
+	}
+	for id, ex := range exchangeResting {
+		if known[id] || strings.HasPrefix(id, "sim_") {
+			continue
+		}
+		aea := ManagedOrder{
+			OrderID:        id,
+			Ticker:         ex.Ticker,
+			Count:          ex.Count,
+			FillCount:      ex.FillCount,
+			RemainingCount: ex.Count - ex.FillCount,
+			Status:         "RESTING",
+			PlacedAt:       time.Now().UTC(),
+			UpdatedAt:      time.Now().UTC(),
+		}
+		ea.space.TrackOrder(&aea)
+		fmt.Fprintf(os.Stderr, "[EXECUTOR] Imported pre-existing resting order %s (%s, %.0f)\n", id, ex.Ticker, ex.Count)
+	}
+
 	for _, order := range ea.space.GetActiveOrders() {
 		if strings.HasPrefix(order.OrderID, "sim_") {
 			continue
