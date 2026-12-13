@@ -98,10 +98,13 @@ func (t *TUI) Pump() {
 	}
 }
 
-// RenderLoop clears the screen and redraws the dashboard immediately, then every interval.
+// RenderLoop clears the screen and redraws the dashboard immediately, then
+// every interval.
 func (t *TUI) RenderLoop(interval time.Duration) {
 	// Enter the alternate screen so the dashboard owns a clean buffer and the
-	// main scrollback is untouched. Fixed-frame redraw inside.
+	// main scrollback is untouched. The 2J clear happens ONCE here; every
+	// subsequent tick overwrites in place instead of blanking (that blank is
+	// the visible "teardown").
 	fmt.Fprint(os.Stdout, "\033[?1049h\033[?25l\033[2J\033[H")
 	t.render()
 
@@ -234,14 +237,15 @@ func (t *TUI) render() {
 
 	out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger)
 
-	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode,
-	// no Lipgloss-dependent cursor arithmetic, no blank GetSize branch.
-	// Differential: skip the full clear+repaint when the frame is unchanged,
-	// which is the normal case between events and the source of alt-screen
-	// tearing under tmux.
+	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode.
+	// Overwrite-in-place: home the cursor, paint, then clear from the cursor
+	// to the end of the screen. No full-screen 2J blank per tick (that blank is
+	// the visible teardown). Differential: skip even that when the frame is
+	// byte-identical.
 	if out != t.lastFrame {
-		fmt.Fprint(os.Stdout, "\033[2J\033[H")
+		fmt.Fprint(os.Stdout, "\033[H")
 		fmt.Fprint(os.Stdout, strings.ReplaceAll(out, "\n", "\r\n"))
+		fmt.Fprint(os.Stdout, "\033[J")
 		t.lastFrame = out
 	}
 	t.lastLines = len(strings.Split(out, "\n"))
