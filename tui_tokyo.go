@@ -81,7 +81,14 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 			if s.Action != ActionActive {
 				badge = tokyoInactive.Render(string(s.Action))
 			}
-			line := fmt.Sprintf("  %-26s Probability=%.2f Confidence=%.2f %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
+			line := fmt.Sprintf("  %-26s Prob=%.2f Conf=%.2f %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
+			if s.Source == "gemini-verified" {
+				ground := " "
+				if s.GroundingUsed {
+					ground = " 🌐"
+				}
+				line += fmt.Sprintf("  V=%.2f/4 C=%.2f%s", s.VerifierLevel, s.VerifierConf, ground)
+			}
 			rows = append(rows, line)
 		}
 	}

@@ -205,12 +205,22 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 		Source:        "gemini-verified",
 		ObservedValue: math.Round(prob*1000) / 1000,
 		StrikeValue:   t.Strike,
+		VerifierLevel: vlv.Level,
+		VerifierConf:  vlv.Confidence,
+		GroundingUsed: r.grounding,
 		Rationale:     fmt.Sprintf("Gemini research p=%.3f verifier_level=%.2f conf=%.2f | %s", prob, vlv.Level, conf, firstN(est.Note, 90)),
 		ExpiresAt:     t.CloseTime,
 	}
 	r.space.PublishSignal(sig)
+	// Emit a dedicated verdict event so the TUI trail shows the gemini read.
+	r.space.EmitEvent(AgentEvent{
+		Type:      EventGeminiVerdict,
+		Ticker:    t.Ticker,
+		Timestamp: time.Now().UTC(),
+		Payload:   fmt.Sprintf("p=%.3f %s V=%.2f fav=%s", prob, action, vlv.Level, est.Side),
+	})
 	if r.verbose {
-		fmt.Printf("[GEMINI][%s] p=%.3f side=%s action=%s verifier=%.2f conf=%.2f\n",
+		fmt.Fprintf(os.Stderr, "[GEMINI][%s] p=%.3f side=%s action=%s verifier=%.2f conf=%.2f\n",
 			t.Ticker, prob, side, action, vlv.Level, conf)
 	}
 }

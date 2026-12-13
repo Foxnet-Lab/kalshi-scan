@@ -40,6 +40,12 @@ type EnrichedSignal struct {
 	Rationale     string       `json:"rationale"`
 	UpdatedAt     time.Time    `json:"updated_at"`
 	ExpiresAt     time.Time    `json:"expires_at"`
+
+	// Gemini pipeline fields (source="gemini-verified"): the Decision-1
+	// verifier's independent assessment of this read.
+	VerifierLevel float64 `json:"verifier_level,omitempty"` // 0..4 rubric
+	VerifierConf  float64 `json:"verifier_conf,omitempty"`  // calibrated P
+	GroundingUsed bool    `json:"grounding_used,omitempty"` // google search grounding
 }
 
 // BookSnapshot represents the latest orderbook state known to the agents.
@@ -83,6 +89,7 @@ const (
 	EventOrderPlaced   EventType = "ORDER_PLACED"
 	EventOrderPulled   EventType = "ORDER_PULLED"
 	EventOrderFilled   EventType = "ORDER_FILLED"
+	EventGeminiVerdict EventType = "GEMINI_VERDICT"
 )
 
 // AgentEvent is pushed across channels to notify subscribed agents in real time.
@@ -396,6 +403,25 @@ func (s *AgentSpace) broadcastLocked(ev AgentEvent) {
 			// Non-blocking drop if consumer is congested
 		}
 	}
+}
+
+// EmitEvent broadcasts a caller-defined event to all subscribers without
+// mutating signal/order state. Used by the Gemini researcher to publish a
+// verdict trail for the TUI.
+func (s *AgentSpace) EmitEvent(ev AgentEvent) {
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	s.mu.Lock()
+	s.auditLog = append(s.auditLog, AgentAuditEntry{
+		Timestamp: ev.Timestamp,
+		Agent:     "gemini",
+		Action:    string(ev.Type),
+		Ticker:    ev.Ticker,
+		Details:   fmt.Sprintf("%v", ev.Payload),
+	})
+	s.broadcastLocked(ev)
+	s.mu.Unlock()
 }
 
 // Snapshot serializes the current agent space state.
