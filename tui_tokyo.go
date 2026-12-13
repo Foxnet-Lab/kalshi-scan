@@ -251,81 +251,109 @@ func durClock(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
 }
 
-// agentSection is one agent's grouped output lines for the live-output page.
-type agentSection struct {
-	tag   string
-	lines []agentLine
+// agentColumnFor maps a captured tag onto its fixed display column. The
+// column ORDER is canonical (see renderAgentOutputPage) so the layout never
+// re-arranges when one agent goes quiet — every agent keeps its slot.
+func agentColumnFor(tag string) string {
+	switch tag {
+	case "GEMINI", "GEMINI-RAW", "GEMINI-VERIFY", "GEMINI-TOK", "GEMINI-RESEARCH":
+		return "GEMINI"
+	case "EXECUTOR", "RISK", "FEES":
+		return "EXECUTOR"
+	case "UNDERWRITER":
+		return "UNDERWRITER"
+	case "SETTLE-ALARM":
+		return "SETTLE-ALARM"
+	case "WS-BOOKS":
+		return "WS-BOOKS"
+	case "SCHEMA-RELOAD":
+		return "SCHEMA"
+	default:
+		return "OTHER"
+	}
 }
 
-// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): live diagnostic lines
-// from every agent, captured into the agentLog ring by the stderr tee, grouped
-// by agent tag with the newest line on top. Auto-fits to the pane height by
-// trimming the oldest lines and, if still too tall, whole sections.
+// fixedAgentColumnOrder is the stable left-to-right column order for the
+// live-output page. Columns with no captured lines are omitted, but the
+// remaining columns always render in exactly this relative order.
+var fixedAgentColumnOrder = []string{"EXECUTOR", "GEMINI", "UNDERWRITER", "SETTLE-ALARM", "WS-BOOKS", "SCHEMA", "OTHER"}
+
+// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): one fixed column per
+// agent, streaming that agent's newest captured lines, all columns shown in
+// parallel side-by-side so research, execution, and underwriting are visible
+// simultaneously. Newest line per agent at the top of its column; each column
+// independently truncates to its own latest N that fit the pane height.
 func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
 	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
 
-	// Group by tag, newest first.
-	var sections []agentSection
-	byTag := map[string][]agentLine{}
-	var order []string
+	// Bucket each captured line into its canonical column, newest first.
+	byCol := map[string][]agentLine{}
 	for i := len(lines) - 1; i >= 0; i-- {
-		l := lines[i]
-		if _, ok := byTag[l.Tag]; !ok {
-			order = append(order, l.Tag)
-		}
-		byTag[l.Tag] = append(byTag[l.Tag], l)
-	}
-	for _, tag := range order {
-		sections = append(sections, agentSection{tag: tag, lines: byTag[tag]})
+		col := agentColumnFor(lines[i].Tag)
+		byCol[col] = append(byCol[col], lines[i])
 	}
 
-	rows := []string{title, pageRow, ""}
-	if len(sections) == 0 {
-		rows = append(rows, tokyoVal.Render("  No agent output captured yet. Agents log to stderr; the tee mirrors it here."))
-	} else {
-		rows = appendAgentSections(rows, sections, boxWidth)
+	// Stable order: filter the fixed list to columns that have output, keeping
+	// the canonical relative order.
+	active := make([]string, 0, len(fixedAgentColumnOrder))
+	for _, c := range fixedAgentColumnOrder {
+		if len(byCol[c]) > 0 {
+			active = append(active, c)
+		}
+	}
+	if len(active) == 0 {
+		rows := []string{title, pageRow, "", tokyoVal.Render("  No agent output captured yet. Agents log to stderr; the tee mirrors it here.")}
+		return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
 	}
 
-	// Paint sections; budget by paneHeight, shrinking oldest sections first.
-	maxRow := paneHeight - 2
-	for len(sections) > 0 && heightOf(strings.Join(rows, "\n")) > maxRow {
-		// Drop the oldest line of the last (oldest) section, then the section.
-		if last := &sections[len(sections)-1]; len(last.lines) > 0 {
-			last.lines = last.lines[:len(last.lines)-1]
-			if len(last.lines) == 0 {
-				sections = sections[:len(sections)-1]
-			}
-		} else {
-			sections = sections[:len(sections)-1]
-		}
-		rows = append([]string{title, pageRow, ""}, appendAgentSections(nil, sections, boxWidth)...)
+	// Height budget: nCols columns side by side, each limited by the pane. The
+	// header + page row take ~3 rows; leave one for breathing.
+	maxHeaderRows := 4
+	maxColHeight := maxInt(4, paneHeight-maxHeaderRows-1)
+
+	// Width budget: equal columns across the inner box width.
+	nCols := len(active)
+	sep := 1
+	colW := (boxWidth - sep*(nCols-1) - 4) / nCols
+	if colW < 18 {
+		colW = 18
 	}
+
+	cols := make([]string, 0, nCols)
+	for _, c := range active {
+		cl := byCol[c]
+		n := len(cl)
+		if n > maxColHeight {
+			n = maxColHeight
+		}
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			l := cl[i]
+			line := fmt.Sprintf("%s %s", l.At.Format("15:04:05"), l.Text)
+			b.WriteString(truncStr(line, colW-2))
+			b.WriteString("\n")
+		}
+		colText := strings.TrimRight(b.String(), "\n")
+		col := lipgloss.NewStyle().
+			Width(colW).
+			Padding(0, 1).
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(tokyoCyan).
+			Foreground(tokyoFg).
+			Render("── " + c + " ──\n" + colText)
+		cols = append(cols, col)
+	}
+
+	body := lipgloss.JoinHorizontal(lipgloss.Top, cols...)
+	full := title + "\n" + pageRow + "\n\n" + body
+	return renderAgentPageBox(boxWidth, full)
+}
+
+// renderAgentPageBox wraps page content in the dashboard box.
+func renderAgentPageBox(boxWidth int, content string) string {
 	if boxWidth < 40 {
 		boxWidth = 40
 	}
-	return tokyoBox.Width(boxWidth).Render(strings.Join(rows, "\n"))
-}
-
-// appendAgentSections appends a per-agent section block to rows and returns
-// the extended slice.
-func appendAgentSections(rows []string, sections []agentSection, boxWidth int) []string {
-	for _, sec := range sections {
-		head := fmt.Sprintf("── [%s] ───────────────────────────────────────────────", sec.tag)
-		rows = append(rows, lipgloss.NewStyle().Bold(true).Foreground(tokyoCyan).Render(head))
-		if len(sec.lines) == 0 {
-			continue
-		}
-		// Newest first, up to 4 lines per agent.
-		n := len(sec.lines)
-		if n > 4 {
-			n = 4
-		}
-		for i := 0; i < n; i++ {
-			l := sec.lines[i]
-			line := fmt.Sprintf("  %-16s %s", l.At.Format("15:04:05"), truncStr(l.Text, boxWidth-22))
-			rows = append(rows, lipgloss.NewStyle().Foreground(tokyoFg).Render(line))
-		}
-	}
-	return rows
+	return tokyoBox.Width(boxWidth).Render(content)
 }
