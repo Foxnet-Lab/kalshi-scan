@@ -110,6 +110,34 @@ func targetsFromSchema(schemaPath string) ([]TargetMarket, error) {
 	return targets, nil
 }
 
+// ledgerPoller refreshes the account balance + portfolio value into the shared
+// space every interval so the TUI shows a live bank ledger. Degrades to a
+// no-op if the client is unavailable.
+func ledgerPoller(ctx context.Context, space *AgentSpace, client *Client, interval time.Duration) {
+	if client == nil {
+		return
+	}
+	tk := time.NewTicker(interval)
+	defer tk.Stop()
+	refresh := func() {
+		bal, err := client.GetBalance()
+		if err != nil {
+			return
+		}
+		open := len(space.GetActiveOrders())
+		space.UpdateLedger(bal.BalanceDollars, bal.PortfolioValue, open)
+	}
+	refresh()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			refresh()
+		}
+	}
+}
+
 // wsURLForBase converts an HTTPS trade API base into the WS endpoint.
 // Base "https://api.elections.kalshi.com/trade-api/v2" ->
 // "wss://api.elections.kalshi.com/trade-api/ws/v2".
@@ -346,6 +374,10 @@ func runDualAgentMode(o dualAgentOpts) {
 	}
 	go feedHub.Run(ctx)
 	go executor.Run(ctx)
+
+	// Live bank ledger: refresh account balance + portfolio every 20s and
+	// publish into the shared space for the TUI.
+	go ledgerPoller(ctx, space, client, 20*time.Second)
 
 	if o.vectorInfer {
 		var store VectorStore

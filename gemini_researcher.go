@@ -243,13 +243,6 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 		ExpiresAt:     t.CloseTime,
 	}
 	r.space.PublishSignal(sig)
-	// Emit a dedicated verdict event so the TUI trail shows the gemini read.
-	r.space.EmitEvent(AgentEvent{
-		Type:      EventGeminiVerdict,
-		Ticker:    t.Ticker,
-		Timestamp: time.Now().UTC(),
-		Payload:   fmt.Sprintf("p=%.3f %s V=%.2f fav=%s", prob, action, vlv.Level, est.Side),
-	})
 	if r.verbose {
 		fmt.Fprintf(os.Stderr, "[GEMINI][%s] p=%.3f side=%s action=%s verifier=%.2f conf=%.2f\n",
 			t.Ticker, prob, side, action, vlv.Level, conf)

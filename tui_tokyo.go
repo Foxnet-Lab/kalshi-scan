@@ -63,19 +63,46 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 }, geminiSigs []struct {
 	Ticker string
 	S      EnrichedSignal
-}, tail []AgentEvent) string {
+}, tail []AgentEvent, ledger Ledger) string {
 	title := tokyoHeader.Render("KALSHI HIGH-FREQUENCY TRADING ENGINE")
 
 	rows := []string{
 		title,
 		"",
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:             "), tokyoVal.Render(uptime)),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:    "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity:            "), tokyoVal.Render(fmt.Sprintf("%d Placed / %d Pulled / %d Filled", placed, pulled, filled))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database:           "), tokyoVal.Render(fmt.Sprintf("%d Records / %.4f Brier (%d held)", storeCount, brier, held))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders:            "), tokyoVal.Render(fmt.Sprintf("%d Resting / %d Cancelled / %d Filled", resting, cxl, filledOrders))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:                 "), tokyoVal.Render(uptime)),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:        "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity:                "), tokyoVal.Render(fmt.Sprintf("%d Placed / %d Pulled / %d Filled", placed, pulled, filled))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database:               "), tokyoVal.Render(fmt.Sprintf("%d Records / %.4f Brier (%d held out)", storeCount, brier, held))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders:                "), tokyoVal.Render(fmt.Sprintf("%d Resting / %d Cancelled / %d Filled", resting, cxl, filledOrders))),
 	}
 
+	// Live bank ledger.
+	rows = append(rows,
+		"",
+		tokyoSubHeader.Render("── Bank Ledger ─────────────────────────────────────────────"),
+	)
+	if !ledger.SessionStart.IsZero() {
+		pnl := ledger.RealizedPnL
+		pnlStyle := tokyoVal
+		pnlTxt := fmt.Sprintf("+$%.2f", pnl)
+		if pnl < 0 {
+			pnlTxt = fmt.Sprintf("-$%.2f", -pnl)
+			pnlStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoRed)
+		} else if pnl > 0 {
+			pnlStyle = lipgloss.NewStyle().Bold(true).Foreground(tokyoGreen)
+		}
+		rows = append(rows,
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Account Balance:      "), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.Balance))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Portfolio Value:      "), tokyoVal.Render(fmt.Sprintf("$%.2f", ledger.Portfolio))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Realized Profit/Loss: "), pnlStyle.Render(pnlTxt)),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Open Positions:       "), tokyoVal.Render(fmt.Sprintf("%d", ledger.OpenOrders))),
+			fmt.Sprintf("  %s  %s", tokyoLabel.Render("Session Since:        "), tokyoVal.Render(ledger.SessionStart.Format("15:04:05 MST"))),
+		)
+	} else {
+		rows = append(rows, fmt.Sprintf("  %s", tokyoLabel.Render("Ledger: awaiting first balance poll")))
+	}
+
+	// Top signals — no abbreviations in labels.
 	if len(topSigs) > 0 {
 		rows = append(rows, "", tokyoSubHeader.Render("── Top Signals ─────────────────────────────────────────"))
 		for _, ts := range topSigs {
@@ -84,18 +111,12 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 			if s.Action != ActionActive {
 				badge = tokyoInactive.Render(string(s.Action))
 			}
-			line := fmt.Sprintf("  %-26s Prob=%.2f Conf=%.2f %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
-			if s.Source == "gemini-verified" {
-				ground := " "
-				if s.GroundingUsed {
-					ground = " 🌐"
-				}
-				line += fmt.Sprintf("  V=%.2f/4 C=%.2f%s", s.VerifierLevel, s.VerifierConf, ground)
-			}
+			line := fmt.Sprintf("  %-26s Probability %.2f  Confidence %.2f  %s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.Confidence, badge)
 			rows = append(rows, line)
 		}
 	}
 
+	// Gemini research panel.
 	if len(geminiSigs) > 0 {
 		rows = append(rows, "", tokyoSubHeader.Render("── Gemini Research ─────────────────────────────────────"))
 		for _, ts := range geminiSigs {
@@ -104,20 +125,22 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 			if s.Action != ActionActive {
 				badge = tokyoInactive.Render(string(s.Action))
 			}
-			ground := " "
+			ground := ""
 			if s.GroundingUsed {
-				ground = " 🌐"
+				ground = "  Grounded with Search"
 			}
-			line := fmt.Sprintf("  %-26s p=%.3f V=%.2f/4 c=%.2f %s%s", truncStr(ts.Ticker, 26), s.TrueProbYES, s.VerifierLevel, s.VerifierConf, badge, ground)
+			line := fmt.Sprintf("  %-26s Probability %.3f  Verifier Level %.2f / 4  Confidence %.2f  %s%s",
+				truncStr(ts.Ticker, 26), s.TrueProbYES, s.VerifierLevel, s.VerifierConf, badge, ground)
 			rows = append(rows, line)
 		}
 	}
 
+	// Event tail — human-readable event types, no abbreviations.
 	if len(tail) > 0 {
 		rows = append(rows, "", tokyoSubHeader.Render("── Event Tail ──────────────────────────────────────────"))
 		for i := len(tail) - 1; i >= 0; i-- {
 			ev := tail[i]
-			line := fmt.Sprintf("  %-14s %-12s %s", string(ev.Type), truncStr(ev.Ticker, 24), ev.Timestamp.Format("15:04:05"))
+			line := fmt.Sprintf("  %-16s %-12s %s", eventLabel(ev.Type), truncStr(ev.Ticker, 24), ev.Timestamp.Format("15:04:05"))
 			rows = append(rows, lipgloss.NewStyle().Foreground(tokyoOrange).Render(line))
 		}
 	}
@@ -127,4 +150,24 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 		boxWidth = 40
 	}
 	return tokyoBox.Width(boxWidth).Render(content)
+}
+
+// eventLabel maps internal event enums to plain-English labels.
+func eventLabel(t EventType) string {
+	switch t {
+	case EventSignalUpdated:
+		return "Signal Updated"
+	case EventSignalPull:
+		return "Signal Pulled"
+	case EventBookUpdated:
+		return "Book Updated"
+	case EventOrderPlaced:
+		return "Order Placed"
+	case EventOrderPulled:
+		return "Order Pulled"
+	case EventOrderFilled:
+		return "Order Filled"
+	default:
+		return string(t)
+	}
 }

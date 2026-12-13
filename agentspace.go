@@ -89,7 +89,6 @@ const (
 	EventOrderPlaced   EventType = "ORDER_PLACED"
 	EventOrderPulled   EventType = "ORDER_PULLED"
 	EventOrderFilled   EventType = "ORDER_FILLED"
-	EventGeminiVerdict EventType = "GEMINI_VERDICT"
 )
 
 // AgentEvent is pushed across channels to notify subscribed agents in real time.
@@ -132,6 +131,19 @@ type AgentSpace struct {
 	auditLog     []AgentAuditEntry
 	subscribers  []chan AgentEvent
 	filePath     string
+	ledger       Ledger
+}
+
+// Ledger is the live bank ledger: account balance + portfolio value, dialed to
+// session start so realized P/L is honest.
+type Ledger struct {
+	Balance      float64   `json:"balance_dollars"`
+	Portfolio    float64   `json:"portfolio_value_dollars"`
+	StartBalance float64   `json:"session_start_balance"`
+	SessionStart time.Time `json:"session_start"`
+	RealizedPnL  float64   `json:"realized_pnl"` // balance-delta over the session
+	OpenOrders   int       `json:"open_orders"`
+	LastUpdated  time.Time `json:"last_updated"`
 }
 
 // NewAgentSpace creates a new shared agent space.
@@ -408,20 +420,35 @@ func (s *AgentSpace) broadcastLocked(ev AgentEvent) {
 // EmitEvent broadcasts a caller-defined event to all subscribers without
 // mutating signal/order state. Used by the Gemini researcher to publish a
 // verdict trail for the TUI.
-func (s *AgentSpace) EmitEvent(ev AgentEvent) {
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
-	}
+// UpdateLedger writes the latest bank snapshot. The first write seeds the
+// session-start baseline; subsequent writes derive realized P/L.
+func (s *AgentSpace) UpdateLedger(balance, portfolio float64, openOrders int) {
 	s.mu.Lock()
-	s.auditLog = append(s.auditLog, AgentAuditEntry{
-		Timestamp: ev.Timestamp,
-		Agent:     "gemini",
-		Action:    string(ev.Type),
-		Ticker:    ev.Ticker,
-		Details:   fmt.Sprintf("%v", ev.Payload),
-	})
-	s.broadcastLocked(ev)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if s.ledger.SessionStart.IsZero() {
+		s.ledger = Ledger{
+			Balance:      balance,
+			Portfolio:    portfolio,
+			StartBalance: balance,
+			SessionStart: now,
+			OpenOrders:   openOrders,
+			LastUpdated:  now,
+		}
+		return
+	}
+	s.ledger.Balance = balance
+	s.ledger.Portfolio = portfolio
+	s.ledger.RealizedPnL = balance - s.ledger.StartBalance
+	s.ledger.OpenOrders = openOrders
+	s.ledger.LastUpdated = now
+}
+
+// GetLedger returns a copy of the live bank ledger.
+func (s *AgentSpace) GetLedger() Ledger {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ledger
 }
 
 // Snapshot serializes the current agent space state.
