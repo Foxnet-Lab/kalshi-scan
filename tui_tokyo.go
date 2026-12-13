@@ -272,7 +272,7 @@ func durClock(d time.Duration) string {
 // re-arranges when one agent goes quiet — every agent keeps its slot.
 func agentColumnFor(tag string) string {
 	switch tag {
-	case "GEMINI", "GEMINI-RAW", "GEMINI-VERIFY", "GEMINI-TOK", "GEMINI-RESEARCH":
+	case "GEMINI", "GEMINI-RAW", "GEMINI-VERIFY", "GEMINI-TOK", "GEMINI-RESEARCH", "DEEP-RESEARCH":
 		return "RESEARCHER"
 	case "GEMINI-OUT", "COMMUNICATOR", "SYNTHESIS":
 		return "COMMUNICATOR"

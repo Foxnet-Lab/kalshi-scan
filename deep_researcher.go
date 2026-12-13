@@ -40,6 +40,7 @@ type DeepResearcher struct {
 	staleAfter time.Duration
 	minPoll    time.Duration // don't hammer a live-game series
 	logf       func(format string, args ...any)
+	lastStream time.Time // throttle researcher-box streaming lines
 }
 
 // deepSeriesCtx is the per-series external snapshot.
@@ -94,6 +95,15 @@ func (d *DeepResearcher) scanOnce(ctx context.Context) {
 		return
 	}
 
+	// Attach best-effort region coordinates so weather/alerts/quakes are
+	// location-accurate, not the reference DC metro (fallback when unknown).
+	nrg := &northAmericaRegion{} // lightweight region resolver (no network)
+	for _, tm := range series {
+		if lat, lon, ok := nrg.resolve(tm.Series); ok {
+			tm.Lat, tm.Lon = lat, lon
+		}
+	}
+
 	// Refresh stale entries, newest-first by last access, a few per tick.
 	var keys []string
 	d.mu.Lock()
@@ -140,7 +150,7 @@ func (d *DeepResearcher) refresh(ctx context.Context, tm *TargetMarket) deepSeri
 	case "nfl", "ncaa", "nba", "mlb", "nhl", "soccer", "tennis":
 		c.summary = d.sportsContext(ctx, domain)
 	case "weather":
-		c.summary = d.weatherContext(ctx, tm.Series)
+		c.summary = d.weatherContextAt(ctx, tm.Series, tm.Lat, tm.Lon)
 	case "politics":
 		c.summary = d.politicsContext(ctx)
 	case "econ":
@@ -149,9 +159,9 @@ func (d *DeepResearcher) refresh(ctx context.Context, tm *TargetMarket) deepSeri
 		c.summary = d.genericContext(ctx, tm.Series)
 	}
 	// Every series also gets the no-key global environment layer (space,
-	// earth, time, weather at reference metro) so markets anywhere see the
-	// live world state without any API key.
-	c.summary = append(c.summary, d.globalEnvironment(ctx)...)
+	// earth, time, weather at the series region or reference metro) so markets
+	// anywhere see the live world state without any API key.
+	c.summary = append(c.summary, d.globalEnvironment(ctx, tm.Series, tm.Lat, tm.Lon)...)
 	c.at = time.Now()
 	d.mu.Lock()
 	d.cache[tm.Series] = c
@@ -161,7 +171,9 @@ func (d *DeepResearcher) refresh(ctx context.Context, tm *TargetMarket) deepSeri
 
 // inject publishes one synthesized observation line per series on the shared
 // space under FeedID "<series>" so agentSpaceObservations picks it up for
-// every market in that series.
+// every market in that series. It also streams a throttled [DEEP-RESEARCH]
+// line to stderr so the TUI's Researcher box shows the live external context
+// feeding the stack (never more than ~1 line per 5s).
 func (d *DeepResearcher) inject(series string, c deepSeriesCtx) {
 	text := strings.Join(c.summary, "; ")
 	if text == "" {
@@ -174,6 +186,16 @@ func (d *DeepResearcher) inject(series string, c deepSeriesCtx) {
 		Text:      deepTrunc(text, 400),
 		Timestamp: time.Now().UTC(),
 	})
+
+	d.mu.Lock()
+	due := time.Since(d.lastStream) > 5*time.Second
+	if due {
+		d.lastStream = time.Now()
+	}
+	d.mu.Unlock()
+	if due {
+		fmt.Fprintf(os.Stderr, "[DEEP-RESEARCH] %s: %s\n", series, deepTrunc(text, 220))
+	}
 }
 
 // classify guesses what a market is about from its series code and category.
@@ -387,33 +409,63 @@ func shortTeam(display string) string {
 
 // ---------- weather ----------
 
-// weatherContext pulls a light national weather snapshot (a few major metros)
-// — with no location codes on the market we inject a general condition strip.
-func (d *DeepResearcher) weatherContext(ctx context.Context, series string) []string {
-	cities := []struct{ name, lat, lon string }{
-		{"New York", "40.71", "-74.01"},
-		{"Chicago", "41.88", "-87.63"},
-		{"LA", "34.05", "-118.24"},
-		{"Dallas", "32.78", "-96.80"},
-		{"Miami", "25.76", "-80.19"},
-	}
+// weatherContextAt pulls current conditions for the market's own region when
+// coords are known, otherwise the reference metros.
+func (d *DeepResearcher) weatherContextAt(ctx context.Context, series string, lat, lon float64) []string {
 	var out []string
-	for _, c := range cities {
-		u := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&current=temperature_2m,precipitation,wind_speed_10m&temperature_unit=fahrenheit",
-			c.lat, c.lon)
-		var r struct {
-			Current struct {
-				Temp      float64 `json:"temperature_2m"`
-				Precip    float64 `json:"precipitation"`
-				WindSpeed float64 `json:"wind_speed_10m"`
-			} `json:"current"`
+
+	// Series region first (location-accurate).
+	if lat != 0 || lon != 0 {
+		if s := d.oneMetroWeather(ctx, "market-region", lat, lon); s != "" {
+			out = append(out, s)
 		}
-		if err := d.getJSON(ctx, u, &r); err == nil {
-			out = append(out, fmt.Sprintf("%s %s weather: %.1fF, precip %.1fmm, wind %.0fmph",
-				series, c.name, r.Current.Temp, r.Current.Precip, r.Current.WindSpeed))
+	}
+
+	// Reference metros when no region (or in addition on weather-only boards).
+	for _, c := range refMetros {
+		if s := d.oneMetroWeather(ctx, c.name, c.lat, c.lon); s != "" {
+			out = append(out, s)
 		}
 	}
 	return out
+}
+
+type metro struct {
+	name     string
+	lat, lon float64
+}
+
+// refMetros is the fallback set when a series has no region anchor.
+var refMetros = []metro{
+	{"New York", 40.71, -74.01},
+	{"Chicago", 41.88, -87.63},
+	{"LA", 34.05, -118.24},
+	{"Dallas", 32.78, -96.80},
+	{"Miami", 25.76, -80.19},
+}
+
+// anchorNear returns a display name when lat/lon look set.
+func anchorNear(lat, lon float64) (string, bool) {
+	if lat == 0 && lon == 0 {
+		return "", false
+	}
+	return "market-region", true
+}
+
+// oneMetroWeather fetches current conditions at one coordinate.
+func (d *DeepResearcher) oneMetroWeather(ctx context.Context, name string, lat, lon float64) string {
+	u := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&current=temperature_2m,precipitation,wind_speed_10m&temperature_unit=fahrenheit", lat, lon)
+	var r struct {
+		Current struct {
+			Temp      float64 `json:"temperature_2m"`
+			Precip    float64 `json:"precipitation"`
+			WindSpeed float64 `json:"wind_speed_10m"`
+		} `json:"current"`
+	}
+	if err := d.getJSON(ctx, u, &r); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s weather: %.1fF, precip %.1fmm, wind %.0fmph", name, r.Current.Temp, r.Current.Precip, r.Current.WindSpeed)
 }
 
 // ---------- politics / econ / generic ----------
@@ -457,8 +509,17 @@ func (d *DeepResearcher) genericContext(ctx context.Context, series string) []st
 
 // globalEnvironment returns a compact strip of the live world state from
 // keyless public APIs, used to enrich every series context.
-func (d *DeepResearcher) globalEnvironment(ctx context.Context) []string {
+func (d *DeepResearcher) globalEnvironment(ctx context.Context, series string, lat, lon float64) []string {
 	var out []string
+
+	// Sunrise/sunset at the market's region when known, else reference DC.
+	sunLat, sunLon := 38.9, -77.03
+	sunName := "region"
+	if lat != 0 || lon != 0 {
+		sunLat, sunLon = lat, lon
+		sunName = "market"
+	}
+	_ = sunName
 
 	// ISS position (open-notify, no key)
 	var iss struct {
@@ -515,18 +576,19 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context) []string {
 		}
 	}
 
-	// Sunrise/sunset at a reference point (json.sunrise-sunset, no key)
+	// Sunrise/sunset at the market's region (reference DC fallback).
 	var sun struct {
 		Results struct {
 			Sunrise string `json:"sunrise"`
 			Sunset  string `json:"sunset"`
 		} `json:"results"`
 	}
-	if err := d.getJSON(ctx, "https://api.sunrise-sunset.org/json?lat=38.9&lng=-77.03&formatted=0", &sun); err == nil {
-		out = append(out, fmt.Sprintf("DC sunrise %s sunset %s", shortISO(sun.Results.Sunrise), shortISO(sun.Results.Sunset)))
+	sunURL := fmt.Sprintf("https://api.sunrise-sunset.org/json?lat=%.2f&lng=%.2f&formatted=0", sunLat, sunLon)
+	if err := d.getJSON(ctx, sunURL, &sun); err == nil {
+		out = append(out, fmt.Sprintf("sunrise %s sunset %s (%.1f,%.1f)", shortISO(sun.Results.Sunrise), shortISO(sun.Results.Sunset), sunLat, sunLon))
 	}
 
-	// Whole-sky solar / weather at a reference metro (Open-Meteo, no key)
+	// Whole-sky solar / weather at the market's region (Open-Meteo, no key)
 	var w struct {
 		Current struct {
 			Temp    float64 `json:"temperature_2m"`
@@ -535,12 +597,14 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context) []string {
 			Weather int     `json:"weather_code"`
 		} `json:"current"`
 	}
-	if err := d.getJSON(ctx, "https://api.open-meteo.com/v1/forecast?latitude=38.9&longitude=-77.03&current=temperature_2m,precipitation,weather_code,wind_speed_10m&temperature_unit=fahrenheit", &w); err == nil {
-		out = append(out, fmt.Sprintf("DC metro: %.1fF wind %.0fmph precip %.2fmm code %d",
+	wURL := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&current=temperature_2m,precipitation,weather_code,wind_speed_10m&temperature_unit=fahrenheit", sunLat, sunLon)
+	if err := d.getJSON(ctx, wURL, &w); err == nil {
+		out = append(out, fmt.Sprintf("region weather: %.1fF wind %.0fmph precip %.2fmm code %d",
 			w.Current.Temp, w.Current.Wind, w.Current.Precip, w.Current.Weather))
 	}
 
-	// US-national NOAA alert headline count (weather.gov API, no key)
+	// NOAA alert headline count for the market region (point-based, no key).
+	alURL := fmt.Sprintf("https://api.weather.gov/alerts/active?point=%.2f,%.2f", sunLat, sunLon)
 	var al struct {
 		Features []struct {
 			Props struct {
@@ -549,7 +613,7 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context) []string {
 			} `json:"properties"`
 		} `json:"features"`
 	}
-	if err := d.getJSON(ctx, "https://api.weather.gov/alerts/active?area=DC,MD,VA", &al); err == nil {
+	if err := d.getJSON(ctx, alURL, &al); err == nil {
 		types := map[string]bool{}
 		for _, f := range al.Features {
 			if f.Props.Event != "" {
@@ -562,7 +626,7 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context) []string {
 				parts = append(parts, k)
 			}
 			sort.Strings(parts)
-			out = append(out, fmt.Sprintf("NWS alerts DC/MD/VA: %d (%s)", len(al.Features), strings.Join(parts, ", ")))
+			out = append(out, fmt.Sprintf("NWS alerts at (%.1f,%.1f): %d (%s)", sunLat, sunLon, len(al.Features), strings.Join(parts, ", ")))
 		}
 	}
 
