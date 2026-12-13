@@ -66,11 +66,11 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 	rows := []string{
 		title,
 		"",
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:               "), tokyoVal.Render(uptime)),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:      "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity:              "), tokyoVal.Render(fmt.Sprintf("%d Placed / %d Pulled / %d Filled", placed, pulled, filled))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database:             "), tokyoVal.Render(fmt.Sprintf("%d Records / %.4f Brier (%d held)", storeCount, brier, held))),
-		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders:              "), tokyoVal.Render(fmt.Sprintf("%d Resting / %d Cancelled / %d Filled", resting, cxl, filledOrders))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:             "), tokyoVal.Render(uptime)),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:    "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Order Activity:            "), tokyoVal.Render(fmt.Sprintf("%d Placed / %d Pulled / %d Filled", placed, pulled, filled))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Vector Database:           "), tokyoVal.Render(fmt.Sprintf("%d Records / %.4f Brier (%d held)", storeCount, brier, held))),
+		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Resting Orders:            "), tokyoVal.Render(fmt.Sprintf("%d Resting / %d Cancelled / %d Filled", resting, cxl, filledOrders))),
 	}
 
 	if len(topSigs) > 0 {
