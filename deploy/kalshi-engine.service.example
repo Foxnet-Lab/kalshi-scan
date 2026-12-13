@@ -1,0 +1,16 @@
+[Unit]
+Description=Kalshi high-frequency dual-agent trading engine (DRY-RUN)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${USER}
+WorkingDirectory=$HOME/.kalshi
+ExecStart=$HOME/.kalshi/run.sh
+Restart=on-failure
+RestartSec=5
+# Hard safety: the launcher keeps --dry-run until you deliberately edit run.sh.
+
+[Install]
+WantedBy=default.target

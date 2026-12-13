@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# kalshi-scan production launcher.
+# Defaults to DRY-RUN. Remove --dry-run ONLY when you intend real money.
+set -euo pipefail
+
+BIN="${BIN:-/usr/local/bin/kalshi-scan}"
+BASE="${BASE:-https://api.elections.kalshi.com/trade-api/v2}"
+KEY="${KEY:-2e1839fb-eb17-46ca-8fff-69ce5664eba2}"
+KEYFILE="${KEYFILE:-$HOME/.ssh/id_ed25519}"
+DURATION="${DURATION:-1800s}"
+LOG="${LOG:-$HOME/.kalshi/logs/engine.log}"
+
+mkdir -p "$HOME/.kalshi/logs" "$HOME/.kalshi/data"
+
+# stdout stays on the terminal so the TUI owns the pane; stderr (client
+# warnings, API errors) goes to the log. Between TUI frames the 500ms redraw
+# clears interleaved stdout log lines.
+exec "$BIN" \
+  --dual-agent --vector-infer \
+  --dry-run \
+  --agent-duration "$DURATION" \
+  --base "$BASE" \
+  --key "$KEY" \
+  --keyfile "$KEYFILE" \
+  --targets-from-schema "$HOME/.kalshi/data/schema.json" \
+  --vector-store "$HOME/.kalshi/data/vectors.json" \
+  --space-file "$HOME/.kalshi/data/agent_space.json" \
+  --max-order-size 5 \
+  --exec-min-edge 0.03 \
+  --max-daily-loss 10 \
+  --max-resting-orders 20 \
+  --kill-after-losses 10 \
+  2>>"$LOG"
