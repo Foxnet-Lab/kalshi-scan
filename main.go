@@ -425,6 +425,10 @@ func main() {
 	tuiTick := flag.Duration("tui-tick", 1000*time.Millisecond, "TUI dashboard heartbeat: redraw interval (default 1s = once per second)")
 	schemaTargets := flag.String("targets-from-schema", "", "use GUARANTEED/TIGHT markets from schema JSON as targets")
 	geminiKey := flag.String("gemini-key", os.Getenv("GEMINI_API_KEY"), "AI Studio key for the primary Gemini research pipeline (enables it)")
+	openrouterKey := flag.String("openrouter-key", os.Getenv("OPENROUTER_API_KEY"), "OpenRouter BYOK key: routes gemma researcher/communicator through OpenRouter (free :free model router is the rate-limit/connection-drop backup)")
+	orResearcherModel := flag.String("or-researcher-model", orResearcherModelDefault, "OpenRouter researcher model (Gemma 4 31B)")
+	orCommunicatorModel := flag.String("or-communicator-model", orCommunicatorModelDefault, "OpenRouter communicator model (Gemma 4 26B)")
+	orFreeBackup := flag.Bool("or-free-backup", true, "alternate to the :free model router on rate limits/connection drops (alternating exponential backoff)")
 	geminiPoll := flag.Duration("gemini-poll", 20*time.Second, "Gemini researcher poll interval")
 	geminiGrounding := flag.Bool("gemini-grounding", false, "enable Google Search grounding on Gemini research calls")
 	geminiVerbose := flag.Bool("gemini-verbose", false, "log every Gemini research result to stderr")
@@ -526,6 +530,10 @@ func main() {
 			geminiGrounding: *geminiGrounding,
 			geminiVerbose:   *geminiVerbose,
 			geminiVerLvl:    *geminiVerLvl,
+			openrouterKey:   *openrouterKey,
+			orResearcher:    *orResearcherModel,
+			orCommunicator:  *orCommunicatorModel,
+			orFreeBackup:    *orFreeBackup,
 			wsBooks:         *wsBooks,
 			vectorInfer:     *vectorInfer,
 			vectorStore:     *vectorStore,

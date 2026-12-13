@@ -25,16 +25,20 @@ import (
 // optionally uses Google Search grounding.
 
 type geminiResearcher struct {
-	space       *AgentSpace
-	client      *genai.Client
-	kclient     *Client // Kalshi trade client for market metadata lookups
-	apiKey      string
-	pollEvery   time.Duration
-	researchPM  time.Duration // per-market pacing to stay under RPM
-	grounding   bool          // enable Google Search grounding
-	minVerifier float64       // decision-1 confidence gate for ACTIVE
-	verifierLvl float64       // agreement magnitude: |V-2| >= verifierLvl required
-	verbose     bool
+	space             *AgentSpace
+	client            *genai.Client
+	kclient           *Client // Kalshi trade client for market metadata lookups
+	apiKey            string
+	or                *openRouterClient // OpenRouter BYOK transport (nil = legacy genai)
+	researcherModel   string
+	communicatorModel string
+	orFreeBackup      bool // alternate to the :free model router on rate limits/drops
+	pollEvery         time.Duration
+	researchPM        time.Duration // per-market pacing to stay under RPM
+	grounding         bool          // enable Google Search grounding (gemini transport only)
+	minVerifier       float64       // decision-1 confidence gate for ACTIVE
+	verifierLvl       float64       // agreement magnitude: |V-2| >= verifierLvl required
+	verbose           bool
 
 	mu      sync.Mutex
 	g       *quotaSlim
@@ -44,13 +48,17 @@ type geminiResearcher struct {
 }
 
 type geminiOpts struct {
-	apiKey      string
-	kclient     *Client
-	pollEvery   time.Duration
-	grounding   bool
-	minVerifier float64
-	verifierLvl float64 // agreement magnitude: |V-2| >= verifierLvl required (default 0.7)
-	verbose     bool
+	apiKey            string
+	openrouterKey     string
+	researcherModel   string // openrouter gemma model for the researcher role
+	communicatorModel string // openrouter gemma model for the communicator role
+	orFreeBackup      bool   // fall back to the :free router on rate limits/drops
+	kclient           *Client
+	pollEvery         time.Duration
+	grounding         bool
+	minVerifier       float64
+	verifierLvl       float64 // agreement magnitude: |V-2| >= verifierLvl required (default 0.7)
+	verbose           bool
 }
 
 // marketMeta is the per-market distinguishing context fetched from Kalshi.
@@ -73,35 +81,70 @@ func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, er
 	if o.verifierLvl <= 0 {
 		o.verifierLvl = 0.7
 	}
-	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
-		APIKey:  o.apiKey,
-		Backend: genai.BackendGeminiAPI,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("genai client: %w", err)
+	// Gemma 4 research stack via OpenRouter BYOK: researcher = Gemma 4 31B,
+	// communicator = Gemma 4 26B, with the :free model router as the
+	// rate-limit/connection-drop backup (alternating exponential backoff).
+	if o.researcherModel == "" {
+		o.researcherModel = orResearcherModelDefault
 	}
-	return &geminiResearcher{
-		space:       space,
-		client:      client,
-		kclient:     o.kclient,
-		apiKey:      o.apiKey,
-		pollEvery:   o.pollEvery,
-		grounding:   o.grounding,
-		minVerifier: o.minVerifier,
-		verifierLvl: o.verifierLvl,
-		verbose:     o.verbose,
-		g:           newQuotaSlim(),
-		dataDir:     kalshiDataDir(),
-		meta:        map[string]marketMeta{},
-	}, nil
+	if o.communicatorModel == "" {
+		o.communicatorModel = orCommunicatorModelDefault
+	}
+	r := &geminiResearcher{
+		space:             space,
+		kclient:           o.kclient,
+		apiKey:            o.apiKey,
+		researcherModel:   o.researcherModel,
+		communicatorModel: o.communicatorModel,
+		orFreeBackup:      o.orFreeBackup,
+		pollEvery:         o.pollEvery,
+		grounding:         o.grounding,
+		minVerifier:       o.minVerifier,
+		verifierLvl:       o.verifierLvl,
+		verbose:           o.verbose,
+		g:                 newQuotaSlim(),
+		dataDir:           kalshiDataDir(),
+		meta:              map[string]marketMeta{},
+	}
+	// OpenRouter BYOK transport: all gemma calls (researcher + communicator)
+	// go through openrouter.ai with the user's key; the :free router backs up
+	// rate limits and dropped connections.
+	if o.openrouterKey != "" {
+		r.or = newOpenRouterClient(o.openrouterKey)
+	}
+	// Gemini transport is still needed for the Decision-1 verifier (a Gemini
+	// API-only model not served by OpenRouter) and, when no OpenRouter key
+	// exists, as the legacy in-house generation path.
+	if o.apiKey != "" {
+		client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
+			APIKey:  o.apiKey,
+			Backend: genai.BackendGeminiAPI,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("genai client: %w", err)
+		}
+		r.client = client
+	}
+	if r.or == nil && r.client == nil {
+		return nil, fmt.Errorf("no research transport: set --openrouter-key or --gemini-key")
+	}
+	return r, nil
 }
 
 // Run is the research loop.
 func (r *geminiResearcher) Run(ctx context.Context) {
 	tk := time.NewTicker(r.pollEvery)
 	defer tk.Stop()
-	fmt.Printf("[GEMINI] primary research pipeline active (poll=%v, grounding=%v, minVerifier=%.2f)\n",
-		r.pollEvery, r.grounding, r.minVerifier)
+	transport := "genai"
+	if r.or != nil {
+		transport = fmt.Sprintf("openrouter BYOK (%s researcher / %s communicator", r.researcherModel, r.communicatorModel)
+		if r.orFreeBackup {
+			transport += " + :free router backup"
+		}
+		transport += ")"
+	}
+	fmt.Printf("[GEMINI] primary research pipeline active (poll=%v, transport=%s, grounding=%v, minVerifier=%.2f)\n",
+		r.pollEvery, transport, r.grounding, r.minVerifier)
 	r.researchAll(ctx)
 	for {
 		select {
@@ -195,9 +238,11 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 	meta := r.metadataOf(t.Ticker)
 	ctxPrompt := researchContextPrompt(t, book, meta)
 
-	// Researchers (2x flash-lite, parallel, optional grounding).
+	// Researchers (2x parallel reads from the primary researcher model,
+	// Gemma 4 31B; routed via OpenRouter, :free router is the rate-limit
+	// backup).
 	resCh := make(chan researchResultLite, 2)
-	modelIDs := []string{"gemini-3.1-flash-lite", "gemini-3.5-flash-lite"}
+	modelIDs := []string{r.researcherModel, r.researcherModel}
 	for _, m := range modelIDs {
 		go func(m string) {
 			res, _ := r.generate(ctx, m, researcherPrompt(ctxPrompt), false, false)
@@ -205,8 +250,8 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 		}(m)
 	}
 
-	// Communicator (gemma, priority tier, optional grounding) waits for the
-	// researcher pool then synthesizes a single probability.
+	// Communicator (Gemma 4 26B, priority tier, optional grounding) waits for
+	// the researcher pool then synthesizes a single probability.
 	var pool []string
 	for i := 0; i < len(modelIDs); i++ {
 		select {
@@ -313,8 +358,22 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 	}
 }
 
-// generate calls one generative model with optional grounding.
+// generate calls one generative model with optional grounding. When the
+// OpenRouter BYOK transport is configured, the call goes there (primary
+// model, :free router back up on rate limits/drops, alternating exponential
+// backoff); otherwise it falls back to the in-house genai path.
 func (r *geminiResearcher) generate(ctx context.Context, model, prompt string, priority, grounding bool) (researchResultLite, error) {
+	if r.or != nil {
+		free := ""
+		if r.orFreeBackup {
+			free = model + freeSuffix
+		}
+		text, used, err := r.or.chatWithFallback(ctx, model, free, "", prompt, 220, false)
+		if err != nil {
+			return researchResultLite{model: model}, err
+		}
+		return researchResultLite{model: used, text: text}, nil
+	}
 	cfg := &genai.GenerateContentConfig{MaxOutputTokens: 220}
 	if priority {
 		cfg.ServiceTier = genai.ServiceTierPriority
@@ -338,8 +397,14 @@ func (r *geminiResearcher) generate(ctx context.Context, model, prompt string, p
 	return researchResultLite{model: model}, lastErr
 }
 
-// verify runs Gemini Decision 1 over the market context.
+// verify runs Gemini Decision 1 over the market context. When no Gemini API
+// key is configured the same 0..4 rubric is produced by the communicator
+// model (Gemma 4 26B) over OpenRouter, so an OpenRouter-only setup still gets
+// directionally-verified ACTIVE signals.
 func (r *geminiResearcher) verify(ctx context.Context, ticker string, book BookSnapshot, prob float64) (verifyLite, error) {
+	if r.apiKey == "" && r.or != nil {
+		return r.verifyViaOR(ctx, ticker, book, prob)
+	}
 	if !r.g.take("gemini-decision-1", 10000) {
 		return verifyLite{}, fmt.Errorf("verifier daily quota exhausted")
 	}
@@ -385,6 +450,48 @@ func (r *geminiResearcher) verify(ctx context.Context, ticker string, book BookS
 	return verifyLite{}, fmt.Errorf("no answer")
 }
 
+// verifyViaOR drives the 0..4 YES-certainty rubric with the communicator
+// model (Gemma 4 26B) over the OpenRouter BYOK transport, using the same
+// exponential-backoff/free-router alternation as the research calls. Used
+// when no Gemini API key is configured.
+func (r *geminiResearcher) verifyViaOR(ctx context.Context, ticker string, book BookSnapshot, prob float64) (verifyLite, error) {
+	if !r.g.take("or-verifier", 10000) {
+		return verifyLite{}, fmt.Errorf("verifier daily quota exhausted")
+	}
+	system := "You are an independent Kalshi market verifier. Reply with ONLY a JSON object: " +
+		`{"level": <0..4>, "confidence": <0..1>}. ` +
+		"level rubric: 0=NO certain, 1=Weak NO, 2=Neutral, 3=Weak YES, 4=YES certain. No prose."
+	prompt := fmt.Sprintf("Market %s (ticker %s). Book: yes_bid=%.3f yes_ask_implied=%.3f. "+
+		"Primary researcher probability of YES=%.3f. Score level 0..4 how confident the market resolves YES, and confidence 0..1 in that score.",
+		ticker, ticker, fOr0(book.YesBid), fOr0(book.YesAsk), prob)
+	free := ""
+	if r.orFreeBackup {
+		free = r.communicatorModel + freeSuffix
+	}
+	raw, used, err := r.or.chatWithFallback(ctx, r.communicatorModel, free, system, prompt, 48, true)
+	if err != nil {
+		return verifyLite{}, err
+	}
+	obj, err := extractJSONObject(raw)
+	if err != nil {
+		return verifyLite{}, fmt.Errorf("verifier parse: %w (%s)", err, clipFirst(raw, 80))
+	}
+	var vr struct {
+		Level      float64 `json:"level"`
+		Confidence float64 `json:"confidence"`
+	}
+	if err := json.Unmarshal([]byte(obj), &vr); err != nil {
+		return verifyLite{}, fmt.Errorf("verifier parse: %w (%s)", err, clipFirst(raw, 80))
+	}
+	if vr.Level < 0 || vr.Level > 4 {
+		return verifyLite{}, fmt.Errorf("verifier level out of range: %v", vr.Level)
+	}
+	if r.verbose {
+		fmt.Fprintf(os.Stderr, "[GEMINI-VERIFY] %s level=%.2f conf=%.2f via %s\n", ticker, vr.Level, vr.Confidence, used)
+	}
+	return verifyLite{Level: vr.Level, Confidence: vr.Confidence}, nil
+}
+
 // targets pulls the researcher's target list from the shared space pattern.
 func (r *geminiResearcher) targets() []TargetMarket {
 	// Schema targets are loaded by dual_agent; the researcher re-derives them
@@ -410,10 +517,39 @@ type researchEstimate struct {
 	Note        string  `json:"note,omitempty"`
 }
 
-// generateStructuredGrounding asks the communicator (gemma) for a strict JSON
-// probability estimate with optional Google Search grounding. Exact extraction
-// instead of prose parsing: the model must emit {probability, side, confidence}.
+// generateStructuredGrounding asks the communicator (Gemma 4 26B via
+// OpenRouter BYOK, :free backup) for a strict JSON probability estimate with
+// optional Google Search grounding. Exact extraction instead of prose
+// parsing: the model must emit {probability, side, confidence}.
 func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prompt string, priority, grounding bool) (researchEstimate, error) {
+	if r.or != nil {
+		free := ""
+		if r.orFreeBackup {
+			free = r.communicatorModel + freeSuffix
+		}
+		system := "You are a strict structured-output model. Reply with ONLY a JSON object matching " +
+			`{"probability": <0..1>, "side": "yes"|"no", "confidence": <0..1>, "note": "<one sentence>"}. ` +
+			"No markdown, no prose outside the object."
+		raw, used, err := r.or.chatWithFallback(ctx, r.communicatorModel, free, system, prompt, 128, true)
+		if err != nil {
+			return researchEstimate{}, err
+		}
+		if r.verbose {
+			fmt.Fprintf(os.Stderr, "[GEMINI-RAW] %s (%s)\n", clipFirst(raw, 200), used)
+		}
+		obj, err := extractJSONObject(raw)
+		if err != nil {
+			return researchEstimate{}, fmt.Errorf("structured parse: %w (%s)", err, clipFirst(raw, 80))
+		}
+		var est researchEstimate
+		if err := json.Unmarshal([]byte(obj), &est); err != nil {
+			return researchEstimate{}, fmt.Errorf("structured parse: %w (%s)", err, clipFirst(raw, 80))
+		}
+		if math.IsNaN(est.Probability) || est.Probability < 0 || est.Probability > 1 {
+			return researchEstimate{}, fmt.Errorf("structured prob invalid: %v", est.Probability)
+		}
+		return est, nil
+	}
 	schema := &genai.Schema{
 		Type: genai.TypeObject,
 		Properties: map[string]*genai.Schema{

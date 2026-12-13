@@ -29,6 +29,10 @@ type dualAgentOpts struct {
 	geminiGrounding bool
 	geminiVerbose   bool
 	geminiVerLvl    float64
+	openrouterKey   string
+	orResearcher    string
+	orCommunicator  string
+	orFreeBackup    bool
 	wsBooks         bool
 	tui             bool
 	tuiTick         time.Duration
@@ -304,19 +308,25 @@ func runDualAgentMode(o dualAgentOpts) {
 			researcher.AddTarget(t)
 		}
 	}
-	// Primary pipeline: when a Gemini API key is provided the Gemini researcher
-	// replaces the legacy researcher for book/tight markets and publishes
-	// verified signals into the same AgentSpace the executor reads.
+	// Primary pipeline: when a Gemini API key or an OpenRouter BYOK key is
+	// provided the Gemini researcher replaces the legacy researcher for
+	// book/tight markets and publishes verified signals into the same
+	// AgentSpace the executor reads. Researcher = Gemma 4 31B, communicator =
+	// Gemma 4 26B, both routed through OpenRouter (free :free router backup).
 	var geminiRes *geminiResearcher
-	if o.geminiKey != "" {
+	if o.geminiKey != "" || o.openrouterKey != "" {
 		geminiRes, err = newGeminiResearcher(space, geminiOpts{
-			apiKey:      o.geminiKey,
-			kclient:     client,
-			pollEvery:   o.geminiPoll,
-			grounding:   o.geminiGrounding,
-			minVerifier: 0.45,
-			verifierLvl: o.geminiVerLvl,
-			verbose:     o.geminiVerbose,
+			apiKey:            o.geminiKey,
+			openrouterKey:     o.openrouterKey,
+			researcherModel:   o.orResearcher,
+			communicatorModel: o.orCommunicator,
+			orFreeBackup:      o.orFreeBackup,
+			kclient:           client,
+			pollEvery:         o.geminiPoll,
+			grounding:         o.geminiGrounding,
+			minVerifier:       0.45,
+			verifierLvl:       o.geminiVerLvl,
+			verbose:           o.geminiVerbose,
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "gemini researcher init failed, falling back to legacy:", err)
