@@ -397,13 +397,32 @@ func (r *geminiResearcher) generate(ctx context.Context, model, prompt string, p
 	return researchResultLite{model: model}, lastErr
 }
 
-// verify runs Gemini Decision 1 over the market context. When no Gemini API
-// key is configured the same 0..4 rubric is produced by the communicator
-// model (Gemma 4 26B) over OpenRouter, so an OpenRouter-only setup still gets
-// directionally-verified ACTIVE signals.
+// verify runs the verifier for one market. Preference order:
+//  1. OpenRouter Decision-1 (google/gemini-decision-1 via /api/alpha/decisions,
+//     BYOK) when an OpenRouter key is configured — one robust connection for
+//     everything. No :free variant exists, so on hard failure:
+//  2. gemma verifier (communicator model via OpenRouter, free-router backup)
+//  3. direct Gemini Decisions REST (only when no OpenRouter key).
 func (r *geminiResearcher) verify(ctx context.Context, ticker string, book BookSnapshot, prob float64) (verifyLite, error) {
-	if r.apiKey == "" && r.or != nil {
+	if r.or != nil {
+		state := fmt.Sprintf("Market %s book yes_bid=%.3f yes_ask_implied=%.3f. Research probability=%.3f.",
+			ticker, fOr0(book.YesBid), fOr0(book.YesAsk), prob)
+		qs := map[string]orDecisionQuestion{
+			"q1": {
+				Type:         "score",
+				Criteria:     []string{"Strong NO", "Weak NO", "Neutral", "Weak YES", "Strong YES"},
+				Instructions: "Score how confident the market resolves YES. 0=NO certain, 4=YES certain.",
+			},
+		}
+		if lvl, conf, err := r.or.decide(ctx, state, qs); err == nil {
+			return verifyLite{Level: lvl, Confidence: conf}, nil
+		} else if r.verbose {
+			fmt.Fprintf(os.Stderr, "[GEMINI-VERIFY] Decision-1 via OpenRouter unavailable (%v); gemma verifier fallback\n", err)
+		}
 		return r.verifyViaOR(ctx, ticker, book, prob)
+	}
+	if r.apiKey == "" {
+		return verifyLite{}, fmt.Errorf("no verifier transport: set --openrouter-key or --gemini-key")
 	}
 	if !r.g.take("gemini-decision-1", 10000) {
 		return verifyLite{}, fmt.Errorf("verifier daily quota exhausted")

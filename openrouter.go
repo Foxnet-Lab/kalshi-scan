@@ -239,3 +239,113 @@ func extractJSONObject(s string) (string, error) {
 	}
 	return s[start : end+1], nil
 }
+
+// ---------- Gemini Decision-1 via OpenRouter (/api/alpha/decisions) ----------
+//
+// OpenRouter serves google/gemini-decision-1 through its decisions endpoint
+// (BYOK: the request hits the provider with credits from the caller's key).
+// The request shape mirrors the Gemini Decisions API but uses "state" (string
+// | record | array) instead of "input", and returns answers.q1.{score,
+// confidence} in the same 0..4 rubric the agent gates on. There is no :free
+// variant (404), so retries re-hit the same paid endpoint with exponential
+// backoff; callers fall back to the gemma verifier if this hard-fails.
+
+type orDecisionQuestion struct {
+	Type         string   `json:"type"`
+	Criteria     []string `json:"criteria,omitempty"`
+	Instructions string   `json:"instructions"`
+}
+
+type orDecisionRequest struct {
+	Model     string                        `json:"model"`
+	State     string                        `json:"state"`
+	Questions map[string]orDecisionQuestion `json:"questions"`
+}
+
+type orDecisionResponse struct {
+	Answers map[string]struct {
+		Score      float64 `json:"score"`
+		Confidence float64 `json:"confidence"`
+	} `json:"answers"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+// decide scores one question against a market-state string using
+// google/gemini-decision-1 via OpenRouter. Transient failures (429/5xx/
+// network) retry with exponential backoff; hard failures (auth, model
+// unavailable, malformed request) return immediately so callers can switch to
+// the gemma verifier fallback.
+func (o *openRouterClient) decide(ctx context.Context, state string, questions map[string]orDecisionQuestion) (float64, float64, error) {
+	body, err := json.Marshal(orDecisionRequest{
+		Model:     "google/gemini-decision-1",
+		State:     state,
+		Questions: questions,
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	delay := time.Second
+	var lastErr error
+	for attempt := 0; attempt < orMaxAttempts; attempt++ {
+		// Decisions endpoint lives at /api/alpha/decisions (NOT /api/v1/...).
+		endpoint := strings.TrimSuffix(o.base, "/v1") + "/alpha/decisions"
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+		if err != nil {
+			return 0, 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+o.apiKey)
+		req.Header.Set("HTTP-Referer", "https://github.com/xnet-admin-1/kalshi-scan")
+		req.Header.Set("X-Title", "kalshi-scan")
+
+		resp, err := o.hc.Do(req)
+		if err != nil {
+			return 0, 0, err
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			return 0, 0, rerr
+		}
+		if resp.StatusCode != http.StatusOK {
+			oe := &orError{status: resp.StatusCode, msg: clipFirst(string(raw), 300)}
+			if !isTransientORError(oe) {
+				return 0, 0, oe
+			}
+			lastErr = oe
+			if slep := contextSleep(ctx, delay); slep != nil {
+				return 0, 0, slep
+			}
+			delay *= 2
+			if delay > orMaxBackoff {
+				delay = orMaxBackoff
+			}
+			continue
+		}
+		var dr orDecisionResponse
+		if err := json.Unmarshal(raw, &dr); err != nil {
+			return 0, 0, err
+		}
+		if dr.Error != nil {
+			return 0, 0, fmt.Errorf("openrouter decisions api: %s", dr.Error.Message)
+		}
+		a, ok := dr.Answers["q1"]
+		if !ok {
+			return 0, 0, fmt.Errorf("openrouter decisions: no q1 answer")
+		}
+		return a.Score, a.Confidence, nil
+	}
+	return 0, 0, fmt.Errorf("openrouter decisions retries exhausted: %w", lastErr)
+}
+
+// contextSleep sleeps for d unless the context ends first, returning ctx.Err().
+func contextSleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}

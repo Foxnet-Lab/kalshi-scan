@@ -11,14 +11,25 @@ KEYFILE="${KEYFILE:-$HOME/.ssh/id_ed25519}"
 DURATION="${DURATION:-0}"
 LOG="${LOG:-$HOME/.kalshi/logs/engine.log}"
 GEMINI_KEY="${GEMINI_API_KEY:-}"
+OR_KEY="${OPENROUTER_API_KEY:-}"
 GEMINI_POLL="${GEMINI_POLL:-15s}"
 GEMINI_GROUNDING="${GEMINI_GROUNDING:-1}"
 
 mkdir -p "$HOME/.kalshi/logs" "$HOME/.kalshi/data"
 
 EXTRA_ARGS=()
+# OpenRouter BYOK gemma research stack (Gemma 4 31B researcher / Gemma 4 26B
+# communicator, :free model router as the rate-limit/connection backup).
+if [ -n "$OR_KEY" ]; then
+  EXTRA_ARGS+=(--openrouter-key "$OR_KEY" --gemini-poll "$GEMINI_POLL")
+  EXTRA_ARGS+=(--or-researcher-model google/gemma-4-31b-it)
+  EXTRA_ARGS+=(--or-communicator-model google/gemma-4-26b-a4b-it)
+  EXTRA_ARGS+=(--or-free-backup)
+fi
+# Gemini key enables the Decision-1 verifier (strongest gate) and is the
+# legacy genai transport when no OpenRouter key is set.
 if [ -n "$GEMINI_KEY" ]; then
-  EXTRA_ARGS+=(--gemini-key "$GEMINI_KEY" --gemini-poll "$GEMINI_POLL")
+  EXTRA_ARGS+=(--gemini-key "$GEMINI_KEY")
   if [ "$GEMINI_GROUNDING" = "1" ]; then
     EXTRA_ARGS+=(--gemini-grounding)
   fi
