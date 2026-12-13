@@ -15,7 +15,27 @@ OR_KEY="${OPENROUTER_API_KEY:-}"
 GEMINI_POLL="${GEMINI_POLL:-15s}"
 GEMINI_GROUNDING="${GEMINI_GROUNDING:-1}"
 
+# Background schema sweeper (constant, throttled; see sweep_loop.go). Launch it
+# in its own tmux session so the engine's proxySchemaReload keeps receiving
+# fresh targets while the sweep never competes for API budget.
+SWEEP_ENABLED="${SWEEP_ENABLED:-0}"
+SWEEP_TMUX="${SWEEP_TMUX:-kalshi-sweep}"
+SWEEP_EVERY="${SWEEP_EVERY:-10m}"
+SWEEP_FULL_EVERY="${SWEEP_FULL_EVERY:-6}"
+SWEEP_RPM="${SWEEP_RPM:-120}"
+SWEEP_MIN_LIQ="${SWEEP_MIN_LIQ:-5}"
+SWEEP_MIN_DEPTH="${SWEEP_MIN_DEPTH:-50}"
+SWEEP_MAX_PER_SERIES="${SWEEP_MAX_PER_SERIES:-8}"
+SWEEP_LOG="${SWEEP_LOG:-$HOME/.kalshi/logs/sweep.log}"
+
 mkdir -p "$HOME/.kalshi/logs" "$HOME/.kalshi/data"
+
+if [ "$SWEEP_ENABLED" = "1" ]; then
+  tmux kill-session -t "$SWEEP_TMUX" 2>/dev/null || true
+  tmux new-session -d -s "$SWEEP_TMUX" \
+    "$BIN --schema --schema-loop --schema-loop-every $SWEEP_EVERY --schema-full-every $SWEEP_FULL_EVERY --schema-rpm $SWEEP_RPM --min-liq $SWEEP_MIN_LIQ --min-depth $SWEEP_MIN_DEPTH --max-per-series $SWEEP_MAX_PER_SERIES --schema-out $HOME/.kalshi/data/schema.json --base $BASE --key $KEY --keyfile $KEYFILE 2>>$SWEEP_LOG"
+  echo "sweeper launched in tmux session '$SWEEP_TMUX' (every=$SWEEP_EVERY full=$SWEEP_FULL_EVERY rpm=$SWEEP_RPM)"
+fi
 
 EXTRA_ARGS=()
 # OpenRouter BYOK gemma research stack (Gemma 4 31B researcher / Gemma 4 26B

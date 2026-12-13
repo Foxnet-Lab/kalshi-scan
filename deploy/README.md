@@ -29,12 +29,21 @@ cp deploy/run.sh.example ~/.kalshi/run.sh && chmod +x ~/.kalshi/run.sh
 
 ## Daily operation
 
-1. **Refresh the market shortlist** (fast box or cron; sweeps all open markets):
+1. **Refresh the market shortlist** — run the **constant background sweeper**
+   (throttled at 120 rpm by default so research/executor keep their API share;
+   it hot-reloads into the running engine via `proxySchemaReload`):
    ```bash
-   kalshi-scan --schema --base https://api.elections.kalshi.com/trade-api/v2 \
-     --key "$KALSHI_API_KEY_ID" --keyfile ~/.ssh/id_ed25519 \
-     --schema-out ~/.kalshi/data/schema.json --refresh
+   SWEEP_ENABLED=1 ~/.kalshi/run.sh
+   # or manually:
+   kalshi-scan --schema --schema-loop --schema-loop-every 10m \
+     --schema-full-every 6 --schema-rpm 120 \
+     --schema-out ~/.kalshi/data/schema.json \
+     --base https://api.elections.kalshi.com/trade-api/v2 \
+     --key "$KALSHI_API_KEY_ID" --keyfile ~/.ssh/id_ed25519
    ```
+   Pass 1 walks the whole board (discovers new traded markets), passes 2–6 are
+   cheap book refreshes over the cached traded set, and a full walk runs again
+   every 6 passes, all under the `--schema-rpm` cap.
 2. **Run the engine** (dry-run):
    ```bash
    ~/.kalshi/run.sh           # foreground; or wrap in tmux / systemd
