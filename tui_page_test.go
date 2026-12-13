@@ -73,44 +73,45 @@ func TestAgentOutputPageRenders(t *testing.T) {
 	// Feed out of canonical order: EXECUTOR last so bucketing must still put it
 	// in its fixed slot, not wherever it appeared.
 	log.push("[EXECUTOR] edge found KXT-2 -> placing")
-	out := renderAgentOutputPage(120, 40, log.snapshot(400))
-	for _, want := range []string{"LIVE AGENT OUTPUT", "[EXECUTOR]", "[GEMINI]", "[UNDERWRITER]", "[SETTLE-ALARM]", "PAGE 2"} {
+	out := stripAnsi(renderAgentOutputPage(120, 40, log.snapshot(400)))
+	for _, want := range []string{"LIVE AGENT OUTPUT", "[UNDERWRITER]", "[EXECUTOR]", "[RESEARCHER]", "[COMMUNICATOR]", "[EMBEDDER]", "[MISC]", "PAGE 2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("agent page missing %q", want)
 		}
 	}
-	// Fixed 5-row order (top to bottom).
-	ei := strings.Index(stripAnsi(out), "[EXECUTOR]")
-	gi := strings.Index(stripAnsi(out), "[GEMINI]")
-	ui := strings.Index(stripAnsi(out), "[UNDERWRITER]")
-	si := strings.Index(stripAnsi(out), "[SETTLE-ALARM]")
-	if !(ei >= 0 && gi > ei && ui > gi && si > ui) {
-		t.Errorf("rows not in fixed order: EXECUTOR=%d GEMINI=%d UNDERWRITER=%d SETTLE=%d", ei, gi, ui, si)
+	// Fixed 6-row order (top to bottom).
+	ui := strings.Index(out, "[UNDERWRITER]")
+	ei := strings.Index(out, "[EXECUTOR]")
+	ri := strings.Index(out, "[RESEARCHER]")
+	mi := strings.Index(out, "[MISC]")
+	if !(ui >= 0 && ei > ui && ri > ei && mi > ri) {
+		t.Errorf("rows not in fixed order: UNDERWRITER=%d EXECUTOR=%d RESEARCHER=%d MISC=%d", ui, ei, ri, mi)
 	}
-	// GEMINI-RAW merged into the GEMINI row body.
-	if !strings.Contains(stripAnsi(out), "[GEMINI-RAW]") {
-		t.Errorf("GEMINI-RAW verdict should appear inside the GEMINI row")
-	}
-	// MISC row placeholder exists (5 rows always render, even quiet agents).
-	if !strings.Contains(stripAnsi(out), "[MISC]") {
-		t.Errorf("MISC row should always render")
+	// GEMINI-RAW merged into the RESEARCHER row body.
+	if !strings.Contains(out, "[GEMINI-RAW]") {
+		t.Errorf("GEMINI-RAW verdict should appear inside the RESEARCHER row")
 	}
 }
 
 func TestAgentColumnFor(t *testing.T) {
 	cases := map[string]string{
-		"GEMINI":        "GEMINI",
-		"GEMINI-RAW":    "GEMINI",
-		"GEMINI-VERIFY": "GEMINI",
+		"GEMINI":        "RESEARCHER",
+		"GEMINI-RAW":    "RESEARCHER",
+		"GEMINI-VERIFY": "RESEARCHER",
+		"GEMINI-OUT":    "COMMUNICATOR",
+		"COMMUNICATOR":  "COMMUNICATOR",
+		"EMBED":         "EMBEDDER",
+		"EMBEDDER":      "EMBEDDER",
+		"VECTOR-INFER":  "EMBEDDER",
 		"EXECUTOR":      "EXECUTOR",
 		"RISK":          "EXECUTOR",
 		"FEES":          "EXECUTOR",
 		"UNDERWRITER":   "UNDERWRITER",
-		"SETTLE-ALARM":  "SETTLE-ALARM",
-		"WS-BOOKS":      "WS-BOOKS",
-		"SCHEMA-RELOAD": "SCHEMA",
-		"XYZ":           "OTHER",
-		"OUT":           "OTHER",
+		"SETTLE-ALARM":  "MISC",
+		"WS-BOOKS":      "MISC",
+		"SCHEMA-RELOAD": "MISC",
+		"XYZ":           "MISC",
+		"OUT":           "MISC",
 	}
 	for tag, want := range cases {
 		if got := agentColumnFor(tag); got != want {
@@ -119,23 +120,55 @@ func TestAgentColumnFor(t *testing.T) {
 	}
 }
 
+// TestAgentWrapAndTruncate: long lines wrap to the row width and each agent's
+// block is truncated to the 5-row budget, newest line first.
+func TestAgentWrapAndTruncate(t *testing.T) {
+	log := &agentRing{max: 50}
+	long := "KXTVERYLONGTICKER-26DEC13-T999999 [EXECUTOR] skip X: underwriter declined (the edge after fees is too thin at 0.030 and the account is small) plus some trailing context to force wrapping"
+	for i := 0; i < 8; i++ {
+		log.push("[EXECUTOR] line" + itoa(i) + " " + long)
+	}
+	out := stripAnsi(renderAgentOutputPage(100, 26, log.snapshot(400)))
+	// The newest line (line7) must be present.
+	if !strings.Contains(out, "line7") {
+		t.Errorf("newest executor line missing from stream")
+	}
+	// 6 agents on a 26-row pane => ~3 rows each; a wrapped block must not
+	// exceed that budget in visible rows. line0 (oldest) should have scrolled.
+	if strings.Contains(out, "line0 ") {
+		t.Errorf("oldest executor line should be truncated away")
+	}
+}
+
 // TestAgentMiscRowMerge: WS-BOOKS and SCHEMA-RELOAD lines land in the MISC row
-// on the 5-row layout, so the MISC band streams both.
+// on the 6-row layout, so the MISC band streams both.
 func TestAgentMiscRowMerge(t *testing.T) {
 	log := &agentRing{max: 20}
 	log.push("[WS-BOOKS] stream set -> 5000 markets")
 	log.push("[SCHEMA-RELOAD] +12 new targets")
 	log.push("[WS-BOOKS] stream +5 -> 5005 markets")
-	out := renderAgentOutputPage(120, 40, log.snapshot(400))
-	clean := stripAnsi(out)
-	if !strings.Contains(clean, "[MISC]") {
-		t.Fatalf("MISC row missing:\n%s", clean)
+	out := stripAnsi(renderAgentOutputPage(120, 40, log.snapshot(400)))
+	if !strings.Contains(out, "[MISC]") {
+		t.Fatalf("MISC row missing:\n%s", out)
 	}
 	// The newest WS-BOOKS line must appear before the SCHEMA line inside the
 	// MISC band (both streamed newest-first).
-	wi := strings.Index(clean, "stream +5")
-	si := strings.Index(clean, "+12 new")
+	wi := strings.Index(out, "stream +5")
+	si := strings.Index(out, "+12 new")
 	if !(wi >= 0 && si > wi) {
 		t.Errorf("MISC row should stream newest-first: WS(+5)@%d before SCHEMA@%d", wi, si)
+	}
+}
+
+func TestWrapRunes(t *testing.T) {
+	got := wrapRunes("abcdef", 3)
+	if len(got) != 2 || got[0] != "abc" || got[1] != "def" {
+		t.Errorf("wrapRunes = %v, want [abc def]", got)
+	}
+	if g := wrapRunes("short", 10); len(g) != 1 || g[0] != "short" {
+		t.Errorf("wrapRunes short = %v", g)
+	}
+	if g := wrapRunes("", 5); len(g) != 1 || g[0] != "" {
+		t.Errorf("wrapRunes empty = %v", g)
 	}
 }

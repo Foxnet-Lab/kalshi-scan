@@ -257,37 +257,37 @@ func durClock(d time.Duration) string {
 func agentColumnFor(tag string) string {
 	switch tag {
 	case "GEMINI", "GEMINI-RAW", "GEMINI-VERIFY", "GEMINI-TOK", "GEMINI-RESEARCH":
-		return "GEMINI"
-	case "EXECUTOR", "RISK", "FEES":
-		return "EXECUTOR"
+		return "RESEARCHER"
+	case "GEMINI-OUT", "COMMUNICATOR", "SYNTHESIS":
+		return "COMMUNICATOR"
+	case "EMBED", "EMBEDDER", "EMBEDDING", "VECTOR", "VECTOR-INFER", "INFERENCE":
+		return "EMBEDDER"
 	case "UNDERWRITER":
 		return "UNDERWRITER"
-	case "SETTLE-ALARM":
-		return "SETTLE-ALARM"
-	case "WS-BOOKS":
-		return "WS-BOOKS"
-	case "SCHEMA-RELOAD":
-		return "SCHEMA"
+	case "EXECUTOR", "RISK", "FEES":
+		return "EXECUTOR"
 	default:
-		return "OTHER"
+		// SETTLE-ALARM, WS-BOOKS, SCHEMA-RELOAD, OUT, ... all fold here.
+		return "MISC"
 	}
 }
 
-// fixedAgentRowOrder is the stable top-to-bottom order of the 5 agent rows on
+// fixedAgentRowOrder is the stable top-to-bottom order of the agent rows on
 // page 2. Every row always renders (empty rows show a placeholder) so the
 // layout never collapses or reorders as agents go quiet.
-var fixedAgentRowOrder = []string{"EXECUTOR", "GEMINI", "UNDERWRITER", "SETTLE-ALARM", "MISC"}
+var fixedAgentRowOrder = []string{"UNDERWRITER", "EXECUTOR", "RESEARCHER", "COMMUNICATOR", "EMBEDDER", "MISC"}
 
 // agentRowLabel colorizes a row label in cyan.
 func agentRowLabel(label string) string {
 	return lipgloss.NewStyle().Bold(true).Foreground(tokyoCyan).Render(label)
 }
 
-// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): five fixed rows, one per
-// agent, each streaming that agent's newest captured lines horizontally
-// (label column on the left, latest lines after it). All five agents are
-// visible in parallel; rows keep a stable order regardless of activity. Each
-// row wraps newest-first and truncates to fit the box width.
+// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): one fixed row per agent
+// — UNDERWRITER / EXECUTOR / RESEARCHER / COMMUNICATOR / EMBEDDER / MISC —
+// each streaming that agent's newest captured lines. Every line WRAPS to the
+// row's text width, and each agent's block truncates to at most 5 wrapped
+// rows (fewer on short panes) so the whole page fits. Newest line first,
+// continuation lines indent under the label; stable order always.
 func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
 	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
@@ -296,9 +296,6 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	byRow := map[string][]agentLine{}
 	for i := len(lines) - 1; i >= 0; i-- {
 		row := agentColumnFor(lines[i].Tag)
-		if row == "SCHEMA" || row == "WS-BOOKS" {
-			row = "MISC"
-		}
 		byRow[row] = append(byRow[row], lines[i])
 	}
 
@@ -308,45 +305,75 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		inner = 30
 	}
 
-	// Label column: fixed width so all rows align. Longest label is
-	// "[SETTLE-ALARM]" (13 chars); pad to 14.
+	// Label column: fixed width so all rows align. Longest labels are
+	// "[UNDERWRITER]" and "[COMMUNICATOR]" (13 chars); pad to 14.
 	labelW := 14
 	textW := inner - labelW - 2 // gap between label column and text
+	indent := strings.Repeat(" ", labelW+1)
 
-	// Height budget: title + page row + 5 bands must fit the pane.
+	// Height budget: title + page row + 6 bands must fit the pane; each agent
+	// shows at most 5 wrapped lines, fewer when the pane is short.
 	rows := []string{title, pageRow, ""}
-	bandLines := (paneHeight - 4) / len(fixedAgentRowOrder)
-	if bandLines < 1 {
-		bandLines = 1
+	maxAgentLines := 5
+	perBand := (paneHeight - 4) / len(fixedAgentRowOrder)
+	if perBand < maxAgentLines {
+		maxAgentLines = perBand
 	}
-	if bandLines > 4 {
-		bandLines = 4 // at most 4 stream lines per agent keeps the page tight
+	if maxAgentLines < 1 {
+		maxAgentLines = 1
 	}
 
 	for _, row := range fixedAgentRowOrder {
 		cl := byRow[row]
 		label := agentRowLabel(padCell("["+row+"]", labelW))
 		if len(cl) == 0 {
-			rows = append(rows, label+" "+(tokyoInactive.Render("no output yet")))
+			rows = append(rows, label+" "+tokyoInactive.Render("no output yet"))
 			continue
 		}
-		// Collect the newest bandLines lines of this agent, newest first, each
-		// prefixed with its timestamp and clipped to the text width.
-		n := len(cl)
-		if n > bandLines {
-			n = bandLines
-		}
-		text := make([]string, 0, n)
-		for i := 0; i < n; i++ {
+		// Newest first; wrap each line, accumulating wrapped segments until the
+		// block reaches maxAgentLines rows. Continuation lines indent.
+		block := make([]string, 0, maxAgentLines)
+		first := true
+		for i := 0; i < len(cl) && len(block) < maxAgentLines; i++ {
 			l := cl[i]
-			text = append(text, l.At.Format("15:04:05")+" "+l.Text)
+			src := l.At.Format("15:04:05") + " " + l.Text
+			for _, seg := range wrapRunes(src, textW) {
+				if len(block) >= maxAgentLines {
+					break
+				}
+				if first {
+					block = append(block, label+" "+seg)
+					first = false
+				} else {
+					block = append(block, indent+" "+seg)
+				}
+			}
 		}
-		joined := strings.Join(text, " · ")
-		buf := truncStr(joined, textW)
-		rows = append(rows, label+" "+buf)
+		rows = append(rows, block...)
 	}
 
 	return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
+}
+
+// wrapRunes splits s into segments of at most w runes (hard wrap, safe for
+// long tickers and JSON payloads; word-agnostic so nothing overflows).
+func wrapRunes(s string, w int) []string {
+	if w < 1 {
+		w = 1
+	}
+	r := []rune(s)
+	if len(r) <= w {
+		return []string{s}
+	}
+	out := make([]string, 0, (len(r)+w-1)/w)
+	for i := 0; i < len(r); i += w {
+		end := i + w
+		if end > len(r) {
+			end = len(r)
+		}
+		out = append(out, string(r[i:end]))
+	}
+	return out
 }
 
 // cycCell pads a column header to the cell width in plain runes, then wraps
