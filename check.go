@@ -29,7 +29,7 @@ func cmdCheck(ctx context.Context, client *genai.Client) error {
 	}
 	for _, q := range rowsFor("communicator") {
 		start := time.Now()
-		text, err := genText(ctx, client, q.Model, "Reply with exactly: PONG")
+		text, err := genTextRetry(ctx, client, q.Model, "Reply with exactly: PONG", false)
 		if err != nil {
 			fmt.Printf("  [%-28s] ERROR: %v\n", q.Model, err)
 			continue
