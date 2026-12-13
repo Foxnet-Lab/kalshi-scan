@@ -41,6 +41,10 @@ type TUI struct {
 	enabled  bool
 	fd       int
 	oldState *term.State
+	// paging: current page + a redraw kick so keypresses repaint immediately.
+	page     int
+	redraw   chan struct{}
+	keysDone chan struct{}
 	// counters
 	placed, pulled, filled int
 	renders                int
@@ -51,16 +55,79 @@ type TUI struct {
 	lastBrierUpdate        time.Time
 }
 
+// Shift+1..9 / Ctrl+Shift+1..9 select TUI pages: 0 = dashboard (default),
+// 1 = live agent output, 2+ = reserved. The key reader maps the modified-key
+// byte sequences terminals send ("ES!C [ <digit>;5u" for Ctrl+Shift+digit,
+// with plain digit and shifted-digit fallbacks) onto the page number.
+
+// keyToPage maps a parsed key token to a page. token is the raw byte or the
+// decimal-code modifier pair from a CSI-u sequence. Returns -1 when the key
+// is not a page key.
+func keyToPage(ascii, modifier int, csi bool) int {
+	// CSI-u: ESC [ <ascii> ; <mod> u — mod 5 = Ctrl+Shift, mod 6 = Ctrl+Alt,
+	// mod 4 = Ctrl. Any control-modified digit maps to a page.
+	if csi && modifier >= 0 && (modifier == 4 || modifier == 5 || modifier == 6 || modifier == 7) {
+		return asciiPage(ascii)
+	}
+	// Plain digit or Shift+digit (the 0x21..0x29 punctuation row).
+	if !csi {
+		if p := asciiPage(ascii); p >= 0 {
+			return p
+		}
+		switch ascii {
+		case '!', '@', '#', '$', '%', '^', '&', '*', '(':
+			return mapShiftedDigit(ascii)
+		}
+	}
+	return -1
+}
+
+func asciiPage(ascii int) int {
+	if ascii >= '1' && ascii <= '9' {
+		return ascii - '0'
+	}
+	if ascii == '0' {
+		return 0
+	}
+	return -1
+}
+
+func mapShiftedDigit(ascii int) int {
+	switch ascii {
+	case '!':
+		return 1
+	case '@':
+		return 2
+	case '#':
+		return 3
+	case '$':
+		return 4
+	case '%':
+		return 5
+	case '^':
+		return 6
+	case '&':
+		return 7
+	case '*':
+		return 8
+	case '(':
+		return 9
+	}
+	return -1
+}
+
 func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 	t := &TUI{
-		space:   space,
-		store:   store,
-		events:  space.Subscribe(200),
-		maxTail: 6,
-		start:   time.Now().UTC(),
-		done:    make(chan struct{}),
-		enabled: enabled,
-		fd:      int(os.Stdout.Fd()),
+		space:    space,
+		store:    store,
+		events:   space.Subscribe(200),
+		maxTail:  6,
+		start:    time.Now().UTC(),
+		done:     make(chan struct{}),
+		enabled:  enabled,
+		fd:       int(os.Stdout.Fd()),
+		redraw:   make(chan struct{}, 1),
+		keysDone: make(chan struct{}),
 	}
 	// Resume order-activity counters from restored state so a restart does not
 	// zero the dashboard totals (placed/filled/pulled reflect real history).
@@ -112,7 +179,7 @@ func (t *TUI) Pump() {
 }
 
 // RenderLoop clears the screen and redraws the dashboard immediately, then
-// every interval.
+// every interval. Also starts the terminal key reader for page switching.
 func (t *TUI) RenderLoop(interval time.Duration) {
 	// Enter the alternate screen so the dashboard owns a clean buffer and the
 	// main scrollback is untouched. The 2J clear happens ONCE here; every
@@ -120,6 +187,8 @@ func (t *TUI) RenderLoop(interval time.Duration) {
 	// the visible "teardown").
 	fmt.Fprint(os.Stdout, "\033[?1049h\033[?25l\033[2J\033[H")
 	t.render()
+
+	go t.readKeys()
 
 	tk := time.NewTicker(interval)
 	defer tk.Stop()
@@ -130,7 +199,135 @@ func (t *TUI) RenderLoop(interval time.Duration) {
 			return
 		case <-tk.C:
 			t.render()
+		case <-t.redraw:
+			t.render()
 		}
+	}
+}
+
+// readKeys reads terminal key escapes in raw mode and switches pages. Runs in
+// a goroutine; safe to call even when paging is unavailable (non-tty stdin).
+func (t *TUI) readKeys() {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		close(t.keysDone)
+		return
+	}
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		close(t.keysDone)
+		return
+	}
+	defer func() {
+		_ = term.Restore(fd, oldState)
+		close(t.keysDone)
+	}()
+
+	buf := make([]byte, 1)
+	for {
+		n, _ := os.Stdin.Read(buf)
+		if n != 1 {
+			return
+		}
+		// Parse escape sequences (CSI-u modified keys). Example byte stream
+		// for Ctrl+Shift+1 is typically ESC [ 4 9 ; 5 u (or ESC [ 1 ; 5 u on
+		// some terminals for the digit row). We assemble the params and hand
+		// them to keyToPage.
+		if buf[0] == 0x1b {
+			p := t.parseCSI()
+			if p >= 0 {
+				t.setPage(p)
+			}
+			continue
+		}
+		if p := keyToPage(int(buf[0]), -1, false); p >= 0 {
+			t.setPage(p)
+		}
+	}
+}
+
+// parseCSI consumes one CSI sequence from stdin after an ESC, returning a
+// page number or -1. Handles "ESC [ <num> ; <mod> u" and the Common
+// "ESC [ <num> ; <mod> ~" fallback, plus bare digits.
+func (t *TUI) parseCSI() int {
+	lb := make([]byte, 16)
+	n, _ := os.Stdin.Read(lb) // typically '[' plus params; loop below is safer
+	if n < 1 || lb[0] != '[' {
+		return -1
+	}
+	// Accumulate until a terminating byte (u / ~ / letter).
+	rest := lb[1:n]
+	i := 0
+	for {
+		// Ensure at least one more byte available.
+		if i >= len(rest) {
+			b := make([]byte, 1)
+			if _, err := os.Stdin.Read(b); err != nil {
+				return -1
+			}
+			rest = append(rest, b[0])
+		}
+		c := rest[i]
+		if c == 'u' || c == '~' {
+			return csiPageNum(rest[:i])
+		}
+		if c >= 'A' && c <= 'Z' || c == 'P' || c == 'S' {
+			return -1
+		}
+		i++
+	}
+}
+
+// csiPageNum parses "1;5" or "49;5" style params and maps to a page.
+func csiPageNum(params []byte) int {
+	var nums []int
+	cur := 0
+	has := false
+	for _, c := range params {
+		has = true
+		switch {
+		case c >= '0' && c <= '9':
+			cur = cur*10 + int(c-'0')
+		case c == ';':
+			nums = append(nums, cur)
+			cur = 0
+		default:
+			return -1
+		}
+	}
+	if has {
+		nums = append(nums, cur)
+	}
+	if len(nums) == 0 {
+		return -1
+	}
+	// CSI-u digit row: first param is the encoded key (49='1'..57='9', 48='0')
+	// for the xterm/kitty protocol, or the bare key number (1..9) in the
+	// legacy modified form. Second param (when present) is the modifier bitmask.
+	var ascii, modifier int
+	if len(nums) == 1 {
+		ascii = nums[0]
+		modifier = -1
+	} else {
+		ascii = nums[0]
+		modifier = nums[1]
+	}
+	return keyToPage(ascii, modifier, true)
+}
+
+// setPage switches the active page and forces a redraw.
+func (t *TUI) setPage(p int) {
+	if p < 0 {
+		p = 0
+	}
+	t.mu.Lock()
+	if t.page != p {
+		t.page = p
+	}
+	t.mu.Unlock()
+	select {
+	case t.redraw <- struct{}{}:
+	default:
 	}
 }
 
@@ -285,37 +482,45 @@ func (t *TUI) render() {
 	// the top rows scroll out (overflow) and each repaint churns the scrollback
 	// (flicker). Start with the panels, then trim the event tail (lowest value)
 	// until the whole dashboard fits.
+	t.mu.Lock()
+	curPage := t.page
+	t.mu.Unlock()
+
 	var outFinal string
-	trimNext := false // drop the Next Close panel last (it's the most useful)
-	for {
-		nc := nextClose
-		if trimNext {
-			nc = tick{}
-		}
-		out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger, nc)
-		cells := heightOf(out)
-		if cells <= h {
-			outFinal = out
+	if curPage == 1 {
+		outFinal = renderAgentOutputPage(w-6, h, agentLog.snapshot(400))
+	} else {
+		trimNext := false // drop the Next Close panel last (it's the most useful)
+		for {
+			nc := nextClose
+			if trimNext {
+				nc = tick{}
+			}
+			out := renderTokyoDashboard(w-6, uptime, sigsCount, booksCount, t.placed, t.pulled, t.filled, resting, cancelled, filled, storeCount, brier, held, topSigs, geminiSigs, tail, ledger, nc, curPage)
+			cells := heightOf(out)
+			if cells <= h {
+				outFinal = out
+				break
+			}
+			if len(tail) > 0 {
+				tail = tail[1:]
+				continue
+			}
+			if len(geminiSigs) > 0 {
+				geminiSigs = geminiSigs[:len(geminiSigs)-1]
+				continue
+			}
+			if len(topSigs) > 0 {
+				topSigs = topSigs[:len(topSigs)-1]
+				continue
+			}
+			if !trimNext {
+				trimNext = true
+				continue
+			}
+			outFinal = out // give up gracefully; nothing left to trim
 			break
 		}
-		if len(tail) > 0 {
-			tail = tail[1:]
-			continue
-		}
-		if len(geminiSigs) > 0 {
-			geminiSigs = geminiSigs[:len(geminiSigs)-1]
-			continue
-		}
-		if len(topSigs) > 0 {
-			topSigs = topSigs[:len(topSigs)-1]
-			continue
-		}
-		if !trimNext {
-			trimNext = true
-			continue
-		}
-		outFinal = out // give up gracefully; nothing left to trim
-		break
 	}
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode.

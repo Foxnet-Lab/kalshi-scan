@@ -75,7 +75,7 @@ func TestNextClosePanelRenders(t *testing.T) {
 		S      EnrichedSignal
 	}{tk, sigs[0]})
 
-	out := renderTokyoDashboard(100, "1m", 1, 1, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, topSigs, geminiSigs, nil, Ledger{}, nc)
+	out := renderTokyoDashboard(100, "1m", 1, 1, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, topSigs, geminiSigs, nil, Ledger{}, nc, 0)
 	for _, want := range []string{"Next Close", "Closes in:", "00:47:1", "Bet:", "Odds YES:", "Odds NO:", "Mid / Spread / Depth:", "Edge / Max price:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dashboard missing %q", want)

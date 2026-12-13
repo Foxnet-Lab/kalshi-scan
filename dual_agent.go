@@ -435,6 +435,10 @@ func runDualAgentMode(o dualAgentOpts) {
 		store = ms
 	}
 	if o.tui {
+		// Capture each agent's stderr into the TUI's live-output page BEFORE
+		// agents start logging. Only when the TUI is enabled — otherwise the
+		// engine keeps plain stderr (critical when running headless/systemd).
+		installAgentTee()
 		tui = NewTUI(space, store, true)
 		if tui.enabled {
 			tick := o.tuiTick

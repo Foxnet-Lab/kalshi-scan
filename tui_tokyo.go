@@ -72,11 +72,14 @@ func renderTokyoDashboard(boxWidth int, uptime string, sigsCount, booksCount int
 }, geminiSigs []struct {
 	Ticker string
 	S      EnrichedSignal
-}, tail []AgentEvent, ledger Ledger, nextClose tick) string {
+}, tail []AgentEvent, ledger Ledger, nextClose tick, curPage int) string {
+	pageBanner := fmt.Sprintf("PAGE %d  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output", curPage)
 	title := tokyoHeader.Render("KALSHI HIGH-FREQUENCY TRADING ENGINE")
+	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render(pageBanner)
 
 	rows := []string{
 		title,
+		pageRow,
 		"",
 		fmt.Sprintf("  %s  %s", tokyoLabel.Render("System Uptime:                 "), tokyoVal.Render(uptime)),
 		fmt.Sprintf("  %s  %s", tokyoLabel.Render("Active Signals / Books:        "), tokyoVal.Render(fmt.Sprintf("%d / %d", sigsCount, booksCount))),
@@ -246,4 +249,83 @@ func durClock(d time.Duration) string {
 	m := int(d.Minutes()) % 60
 	s := int(d.Seconds()) % 60
 	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
+
+// agentSection is one agent's grouped output lines for the live-output page.
+type agentSection struct {
+	tag   string
+	lines []agentLine
+}
+
+// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): live diagnostic lines
+// from every agent, captured into the agentLog ring by the stderr tee, grouped
+// by agent tag with the newest line on top. Auto-fits to the pane height by
+// trimming the oldest lines and, if still too tall, whole sections.
+func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
+	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
+	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
+
+	// Group by tag, newest first.
+	var sections []agentSection
+	byTag := map[string][]agentLine{}
+	var order []string
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := lines[i]
+		if _, ok := byTag[l.Tag]; !ok {
+			order = append(order, l.Tag)
+		}
+		byTag[l.Tag] = append(byTag[l.Tag], l)
+	}
+	for _, tag := range order {
+		sections = append(sections, agentSection{tag: tag, lines: byTag[tag]})
+	}
+
+	rows := []string{title, pageRow, ""}
+	if len(sections) == 0 {
+		rows = append(rows, tokyoVal.Render("  No agent output captured yet. Agents log to stderr; the tee mirrors it here."))
+	} else {
+		rows = appendAgentSections(rows, sections, boxWidth)
+	}
+
+	// Paint sections; budget by paneHeight, shrinking oldest sections first.
+	maxRow := paneHeight - 2
+	for len(sections) > 0 && heightOf(strings.Join(rows, "\n")) > maxRow {
+		// Drop the oldest line of the last (oldest) section, then the section.
+		if last := &sections[len(sections)-1]; len(last.lines) > 0 {
+			last.lines = last.lines[:len(last.lines)-1]
+			if len(last.lines) == 0 {
+				sections = sections[:len(sections)-1]
+			}
+		} else {
+			sections = sections[:len(sections)-1]
+		}
+		rows = append([]string{title, pageRow, ""}, appendAgentSections(nil, sections, boxWidth)...)
+	}
+	if boxWidth < 40 {
+		boxWidth = 40
+	}
+	return tokyoBox.Width(boxWidth).Render(strings.Join(rows, "\n"))
+}
+
+// appendAgentSections appends a per-agent section block to rows and returns
+// the extended slice.
+func appendAgentSections(rows []string, sections []agentSection, boxWidth int) []string {
+	for _, sec := range sections {
+		head := fmt.Sprintf("── [%s] ───────────────────────────────────────────────", sec.tag)
+		rows = append(rows, lipgloss.NewStyle().Bold(true).Foreground(tokyoCyan).Render(head))
+		if len(sec.lines) == 0 {
+			continue
+		}
+		// Newest first, up to 4 lines per agent.
+		n := len(sec.lines)
+		if n > 4 {
+			n = 4
+		}
+		for i := 0; i < n; i++ {
+			l := sec.lines[i]
+			line := fmt.Sprintf("  %-16s %s", l.At.Format("15:04:05"), truncStr(l.Text, boxWidth-22))
+			rows = append(rows, lipgloss.NewStyle().Foreground(tokyoFg).Render(line))
+		}
+	}
+	return rows
 }
