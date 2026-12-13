@@ -50,7 +50,7 @@ func runResearch(ctx context.Context, client *genai.Client, prompt string, opts 
 			} else {
 				release := gate.Take(q.Model, estTokens(prompt))
 				_ = release
-				t, err := genTextRetry(ctx, client, q.Model, prompt, true)
+				t, err := genTextRetry(ctx, client, q.Model, prompt, false)
 				text = t
 				ch <- researchOutcome{Model: q.Model, Role: q.Role, Text: text, TimeMS: time.Since(start).Milliseconds(), Err: errString(err)}
 				return
@@ -99,7 +99,7 @@ func runResearch(ctx context.Context, client *genai.Client, prompt string, opts 
 			release := gate.Take(q.Model, estTokens(prompt))
 			_ = release
 			cp := fmt.Sprintf("Synthesize a one-paragraph probability outlook for this research topic using your judgment:\n%s\n\nRank YES/NO and state a numeric probability.", prompt)
-			text, err := genTextRetry(ctx, client, q.Model, cp, false)
+			text, err := genTextRetry(ctx, client, q.Model, cp, true) // gemma: priority tier
 			ch <- researchOutcome{Model: q.Model, Role: q.Role, Text: text, TimeMS: time.Since(start).Milliseconds(), Err: errString(err)}
 		}(q, summaries)
 	}
@@ -137,18 +137,23 @@ func runResearch(ctx context.Context, client *genai.Client, prompt string, opts 
 }
 
 // genTextRetry wraps generateContent with transient-error retry (the gemma
-// models are prone to transient 503s under free-tier demand).
-func genTextRetry(ctx context.Context, client *genai.Client, model, prompt string, hot bool) (string, error) {
+// models are prone to transient 503s under free-tier demand). `priority`
+// requests the priority service tier (fast lane) for slow/hot models and
+// retries longer, since 503s under demand are expected there.
+func genTextRetry(ctx context.Context, client *genai.Client, model, prompt string, priority bool) (string, error) {
 	var last string
-	for attempt := 0; attempt < 3; attempt++ {
-		text, err := genText(ctx, client, model, prompt)
+	attempts, backoff := 3, 3*time.Second
+	if priority {
+		attempts, backoff = 6, 5*time.Second
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		text, err := genText(ctx, client, model, prompt, priority)
 		if err == nil {
 			return text, nil
 		}
 		last = err.Error()
-		// transient 503/429: back off, quota gate re-paces the next try.
 		if strings.Contains(last, "503") || strings.Contains(last, "429") {
-			time.Sleep(time.Duration(attempt+2) * time.Second)
+			time.Sleep(backoff)
 			continue
 		}
 		return "", err

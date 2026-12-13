@@ -20,7 +20,7 @@ func cmdCheck(ctx context.Context, client *genai.Client) error {
 	// 1. Text generation (researchers/communicators).
 	for _, q := range rowsFor("researcher") {
 		start := time.Now()
-		text, err := genText(ctx, client, q.Model, "Reply with exactly: PONG")
+		text, err := genText(ctx, client, q.Model, "Reply with exactly: PONG", false)
 		if err != nil {
 			fmt.Printf("  [%-28s] ERROR: %v\n", q.Model, err)
 			continue
@@ -67,9 +67,13 @@ func cmdCheck(ctx context.Context, client *genai.Client) error {
 	return nil
 }
 
-// genText runs generateContent on any generative model.
-func genText(ctx context.Context, client *genai.Client, model, prompt string) (string, error) {
-	cfg := &genai.GenerateContentConfig{MaxOutputTokens: 32}
+// genText runs generateContent on any generative model. `priority` requests
+// the priority service tier (fast lane); gemma calls use it by default.
+func genText(ctx context.Context, client *genai.Client, model, prompt string, priority bool) (string, error) {
+	cfg := &genai.GenerateContentConfig{MaxOutputTokens: 96}
+	if priority {
+		cfg.ServiceTier = genai.ServiceTierPriority
+	}
 	resp, err := client.Models.GenerateContent(ctx, model, genai.Text(prompt), cfg)
 	if err != nil {
 		return "", err
