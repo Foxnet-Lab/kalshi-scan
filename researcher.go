@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,7 @@ type TargetMarket struct {
 
 // ResearchAgent constantly monitors live real-world inputs and publishes heightened odds.
 type ResearchAgent struct {
+	mu           sync.Mutex
 	space        *AgentSpace
 	client       *Client
 	httpClient   *http.Client
@@ -61,8 +63,16 @@ func NewResearchAgent(space *AgentSpace, client *Client, pollInterval time.Durat
 	}
 }
 
-// AddTarget registers a market to be actively researched.
+// AddTarget registers a market to be actively researched. Safe to call while
+// the research loop is running (progressive schema sync calls this).
 func (ra *ResearchAgent) AddTarget(tm TargetMarket) {
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	for _, t := range ra.targets {
+		if t.Ticker == tm.Ticker {
+			return
+		}
+	}
 	ra.targets = append(ra.targets, tm)
 }
 
@@ -86,7 +96,12 @@ func (ra *ResearchAgent) Run(ctx context.Context) {
 
 // ResearchAll iterates through registered targets and updates AgentSpace.
 func (ra *ResearchAgent) ResearchAll() {
-	for _, target := range ra.targets {
+	ra.mu.Lock()
+	targets := make([]TargetMarket, len(ra.targets))
+	copy(targets, ra.targets)
+	ra.mu.Unlock()
+
+	for _, target := range targets {
 		// Feed-driven targets are owned by the FeedHub, not the legacy evaluators.
 		if target.Feed != "" {
 			continue

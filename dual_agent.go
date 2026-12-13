@@ -150,6 +150,47 @@ func (o dualAgentOpts) tickerList() []string {
 	return out
 }
 
+// proxySchemaReload polls the schema file the sweep is progressively rewriting
+// and adds newly surfaced tickers to the researcher and the WS book stream.
+// Graceful: never removed a target, only added.
+func proxySchemaReload(ctx context.Context, schemaPath string, seeded []TargetMarket, researcher *ResearchAgent, wsHub *WSBookHub) {
+	seen := map[string]bool{}
+	for _, t := range seeded {
+		seen[t.Ticker] = true
+	}
+	tk := time.NewTicker(15 * time.Second)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+		}
+		if _, err := os.Stat(schemaPath); err != nil {
+			continue
+		}
+		ts, err := targetsFromSchema(schemaPath)
+		if err != nil || len(ts) == 0 {
+			continue
+		}
+		var fresh []string
+		for _, t := range ts {
+			if t.Ticker == "" || seen[t.Ticker] {
+				continue
+			}
+			seen[t.Ticker] = true
+			researcher.AddTarget(t)
+			fresh = append(fresh, t.Ticker)
+		}
+		if len(fresh) > 0 {
+			if wsHub != nil {
+				wsHub.AddTickers(fresh)
+			}
+			fmt.Printf("[SCHEMA-RELOAD] +%d new tradeable targets from progressive sync: %v\n", len(fresh), fresh)
+		}
+	}
+}
+
 // runDualAgentMode wires the Research Agent and Execution Agent together through AgentSpace.
 func runDualAgentMode(o dualAgentOpts) {
 	// fmt.Println(...)
@@ -179,9 +220,12 @@ func runDualAgentMode(o dualAgentOpts) {
 		fmt.Fprintln(os.Stderr, "load targets:", err)
 		os.Exit(1)
 	}
-	if len(targets) == 0 {
+	if len(targets) == 0 && o.targetFile != "" && o.schemaTargets == "" {
 		fmt.Fprintln(os.Stderr, "no research targets configured: pass --targets-from-schema or --tickers")
 		os.Exit(1)
+	}
+	if len(targets) == 0 {
+		fmt.Fprintln(os.Stderr, "schema target file currently empty (progressive sync in flight); waiting for first streaming flush")
 	}
 	// Production rule: every schema/file target must be verified against the
 	// exchange before the executor will trade it; prototype tickers never ship
@@ -227,7 +271,7 @@ func runDualAgentMode(o dualAgentOpts) {
 	// Real-time orderbooks over WS: the executor reads live books from the
 	// shared space instead of REST-polling each ticker every second.
 	var wsHub *WSBookHub
-	if o.wsBooks && len(o.tickerList()) > 0 && o.keyID != "" {
+	if o.wsBooks && o.keyID != "" {
 		wsURL := wsURLForBase(o.baseURL)
 		wsHub = NewWSBookHub(space, WsConfig{
 			WSURL:      wsURL,
@@ -241,6 +285,13 @@ func runDualAgentMode(o dualAgentOpts) {
 		go wsHub.Run(ctx)
 		fmt.Printf("[WS-BOOKS] live orderbook streaming enabled for %d markets via %s\n",
 			len(o.tickerList()), wsURL)
+	}
+
+	// Progressive schema sync: while the schema sweep walks the board, new
+	// tradeable targets land in schema.json incrementally. Poll it and add
+	// fresh targets to the researcher / WS stream without a restart.
+	if o.schemaTargets != "" {
+		go proxySchemaReload(ctx, o.schemaTargets, targets, researcher, wsHub)
 	}
 
 	// Optional live dashboard. Renders at the bottom of the terminal without

@@ -31,38 +31,49 @@ func NewWSBookHub(space *AgentSpace, cfg WsConfig) *WSBookHub {
 }
 
 // Run connects, subscribes to orderbook deltas for the configured tickers, and
-// publishes books until ctx is cancelled. Reconnects on failure after a delay.
+// publishes books until ctx is cancelled. Reconnects on failure or on
+// AddTickers (which closes the live connection to force a resubscribe).
 func (h *WSBookHub) Run(ctx context.Context) {
-	c, err := NewWSClient(h.cfg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ws-books: client init: %v\n", err)
-		return
-	}
-	h.client = c
-
-	c.OnBook = func(ticker string, book *LiveBook) {
-		h.mu.Lock()
-		if last, ok := h.lastPub[ticker]; ok && time.Since(last) < 200*time.Millisecond {
-			h.mu.Unlock()
-			return
-		}
-		h.lastPub[ticker] = time.Now()
-		h.mu.Unlock()
-		h.publish(ticker, book)
-	}
-
 	backoff := time.Second
 	for {
-		err := c.RunContext(ctx)
-		if err == nil {
-			return
+		c, err := NewWSClient(h.cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ws-books: client init: %v\n", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		}
+		h.client = c
+		c.OnBook = func(ticker string, book *LiveBook) {
+			h.mu.Lock()
+			if last, ok := h.lastPub[ticker]; ok && time.Since(last) < 200*time.Millisecond {
+				h.mu.Unlock()
+				return
+			}
+			h.lastPub[ticker] = time.Now()
+			h.mu.Unlock()
+			h.publish(ticker, book)
+		}
+		err = c.RunContext(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		if err == nil {
+			// Connection closed without error (e.g. AddTickers): resubscribe.
+			fmt.Fprintf(os.Stderr, "ws-books: resubscribing with %d tickers\n", len(h.cfg.Tickers))
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "ws-books: %v; reconnecting in %v\n", err, backoff)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		fmt.Fprintf(os.Stderr, "ws-books: %v; reconnecting in %v\n", err, backoff)
 		if backoff < 16*time.Second {
 			backoff *= 2
 		}
@@ -86,6 +97,36 @@ func (h *WSBookHub) publish(ticker string, book *LiveBook) {
 		NoDepth:   nsz,
 		UpdatedAt: now,
 	})
+}
+
+// AddTickers adds markets to the running orderbook stream. The existing WS
+// session was subscribed at start; new tickers trigger a reconnect so they are
+// picked up without restarting the engine. Safe to call concurrently.
+func (h *WSBookHub) AddTickers(tickers []string) {
+	seen := map[string]bool{}
+	for _, t := range h.cfg.Tickers {
+		seen[t] = true
+	}
+	changed := false
+	for _, t := range tickers {
+		if !seen[t] {
+			seen[t] = true
+			h.cfg.Tickers = append(h.cfg.Tickers, t)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	h.mu.Lock()
+	h.started = false // signal the Run loop (if in reconnect sleep) to reconnect
+	h.mu.Unlock()
+	// A running loop only notices after its current backoff; force it by
+	// closing the connection if one is live.
+	if h.client != nil && h.client.conn != nil {
+		_ = h.client.conn.Close()
+	}
+	fmt.Printf("[WS-BOOKS] added %d tickers to live stream\n", len(tickers))
 }
 
 // Close tears down the WS connection if one is open.

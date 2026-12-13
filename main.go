@@ -155,14 +155,37 @@ func truncate(s string, n int) string {
 // ---------- market list ----------
 
 type Market struct {
-	Ticker    string `json:"ticker"`
-	Status    string `json:"status"`
-	CloseTime string `json:"close_time"`
-	Volume24h string `json:"volume_24h_fp"`
-	Volume    string `json:"volume_fp"`
-	YesBid    string `json:"yes_bid_dollars"`
-	YesAsk    string `json:"yes_ask_dollars"`
-	Rules     string `json:"rules_primary"`
+	Ticker     string `json:"ticker"`
+	Status     string `json:"status"`
+	CloseTime  string `json:"close_time"`
+	Volume24h  string `json:"volume_24h_fp"`
+	Volume     string `json:"volume_fp"`
+	YesBid     string `json:"yes_bid_dollars"`
+	YesAsk     string `json:"yes_ask_dollars"`
+	NoBid      string `json:"no_bid_dollars"`
+	NoAsk      string `json:"no_ask_dollars"`
+	YesBidSize string `json:"yes_bid_size_fp"`
+	NoBidSize  string `json:"no_bid_size_fp"`
+	Rules      string `json:"rules_primary"`
+}
+
+// toBookInfo converts listing-level quotes to a BookInfo so classification can
+// run with zero extra requests during the streaming gather.
+func (m Market) toBookInfo() BookInfo {
+	bi := BookInfo{Ticker: m.Ticker}
+	if v, err := strconv.ParseFloat(m.YesBid, 64); err == nil && v > 0 {
+		bi.YesBid = &v
+		if s, err := strconv.ParseFloat(m.YesBidSize, 64); err == nil {
+			bi.YesSize = s
+		}
+	}
+	if v, err := strconv.ParseFloat(m.NoBid, 64); err == nil && v > 0 {
+		bi.NoBid = &v
+		if s, err := strconv.ParseFloat(m.NoBidSize, 64); err == nil {
+			bi.NoSize = s
+		}
+	}
+	return bi
 }
 
 type MarketsResp struct {
@@ -422,6 +445,8 @@ func main() {
 	minDepth := flag.Int("min-depth", 100, "schema: min combined contract depth")
 	actionableOnly := flag.Bool("actionable", true, "schema: only GUARANTEED/ARB classes")
 	maxPerSeries := flag.Int("max-per-series", 5, "schema: cap results per series ladder")
+	schemaStreamN := flag.Int("schema-stream-every", 20000, "schema: flush partial shortlist every N traded markets walked")
+	schemaStreamS := flag.Int("schema-stream-seconds", 60, "schema: flush partial shortlist at least every N seconds")
 	schemaOut := flag.String("schema-out", defaultKalshiHome()+"/data/schema.json", "schema mode output file")
 	refreshFlag := flag.Bool("refresh", false, "ignore ticker cache")
 	baseURL := flag.String("base", "https://external-api.demo.kalshi.co/trade-api/v2", "API base URL")
@@ -578,6 +603,8 @@ func main() {
 			minDepth:       *minDepth,
 			actionableOnly: *actionableOnly,
 			maxPerSeries:   *maxPerSeries,
+			streamEvery:    *schemaStreamN,
+			streamEveryS:   *schemaStreamS,
 			out:            *schemaOut,
 		})
 		return
@@ -837,97 +864,171 @@ type schemaOpts struct {
 	actionableOnly bool
 	maxPerSeries   int
 	out            string
+	// Stream flush cadence: emit a partial schema.json every N markets or every
+	// S seconds, whichever comes first, so the engine can trade mid-sync.
+	streamEvery  int
+	streamEveryS int
 }
 
-// runSchemaMode: full sweep -> classify every book -> narrow to ranked action list.
+// streamFlush writes an atomic partial schema snapshot. The engine hot-reloads
+// this file, so every write must be atomic (tmp + rename). Partial flushes
+// include TIGHT so the engine can act on kNN-tradeable markets mid-sync; the
+// final actionable-only write happens once the full board is walked.
+func (o schemaOpts) streamFlush(all map[string]*ProbabilitySchema, f ProbFilter, scanned, books int) {
+	// Streaming tier = candidate surfacing. Listing quotes only expose
+	// top-of-book size, so the strict depth/liquidity bars from the final
+	// sweep would wrongly hide every early find. Drop them here; the
+	// refinement pass later applies the real, book-backed thresholds.
+	f.OnlyActionable = false
+	f.MinDepth = 0
+	f.MinLiquidity = 0
+	shortlist := make([]*ProbabilitySchema, 0, len(all))
+	for _, s := range all {
+		shortlist = append(shortlist, s)
+	}
+	ranked := Narrow(shortlist, f)
+	if ranked == nil {
+		ranked = []*ProbabilitySchema{}
+	}
+	out := map[string]any{
+		"generated": time.Now().UTC().Format(time.RFC3339),
+		"scanned":   scanned,
+		"books":     books,
+		"partial":   true,
+		"shortlist": ranked,
+	}
+	tmp := o.out + ".tmp"
+	if err := os.WriteFile(tmp, mustJSON(out), 0644); err == nil {
+		_ = os.Rename(tmp, o.out)
+	}
+	classCounts := map[string]int{}
+	for _, s := range shortlist {
+		classCounts[s.SchemaClass]++
+	}
+	fmt.Printf("[schema] partial flush: scanned=%d all=%d shortlist=%d classes=%v -> %s\n",
+		scanned, len(all), len(ranked), classCounts, o.out)
+}
+
+// runSchemaMode: streaming sweep. Markets are classified inline from the
+// listing (quotes + rules are already in each page) and a partial schema.json
+// is written on a cadence, so the engine can act on trades while the full
+// board is still walking. The orderbook sweep then refines depth/liquidity and
+// the final write replaces the partial.
 func runSchemaMode(client *Client, o schemaOpts) {
 	t0 := time.Now()
-	tickers, err := client.gatherTickers(defaultKalshiHome()+"/data/tickers.json", o.refresh)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gather:", err)
-		os.Exit(1)
+
+	if o.streamEvery <= 0 {
+		o.streamEvery = 20000
 	}
-	fmt.Printf("gathered %d tickers in %s\n", len(tickers), time.Since(t0).Round(time.Millisecond))
-
-	// sweep books (reuse worker-pool code path)
-	books := sweepBooks(client, tickers, o.workers)
-	fmt.Printf("swept %d books in %s\n", len(books), time.Since(t0).Round(time.Second))
-
-	// fetch rules for series present in books (deterministic detection needs rules)
-	rulesByTicker := fetchRulesForSeries(client, books)
-	fmt.Printf("rules fetched for %d series\n", len(rulesByTicker))
-
-	// classify
-	all := make([]*ProbabilitySchema, 0, len(books))
-	for _, b := range books {
-		rules := rulesByTicker[seriesOf(b.Ticker)] // rules keyed by series
-		det, winner := parseDeterministic(rules)
-		all = append(all, classify(b, det, winner, rules))
+	if o.streamEveryS <= 0 {
+		o.streamEveryS = 90
 	}
 
-	// SECOND PASS: series whose members can carry per-market rules (KXQUICKSETTLE pairs
-	// share a series but have opposite rules). For any series with a GUARANTEED hit,
-	// re-fetch rules per market and reclassify its members.
-	seriesReclass := map[string]bool{}
-	for _, s := range all {
-		if s.SchemaClass == ClassGuaranteed.String() {
-			seriesReclass[s.Series] = true
+	// Streaming gather + inline classification.
+	scanned := 0
+	booksCount := 0
+	all := map[string]*ProbabilitySchema{}
+	var mu sync.Mutex
+
+	// ticker stream for the refinement sweep (gather only hands off traded ones)
+	var tickers []string
+	tickerSeen := map[string]bool{}
+
+	lastFlush := time.Now()
+	flush := func() {
+		mu.Lock()
+		f := ProbFilter{
+			MinLiquidity:   o.minLiq,
+			MinDepth:       float64(o.minDepth),
+			OnlyActionable: o.actionableOnly,
+			MaxPerSeries:   o.maxPerSeries,
 		}
+		o.streamFlush(all, f, scanned, booksCount)
+		mu.Unlock()
 	}
-	if len(seriesReclass) > 0 {
-		fmt.Printf("per-market rule re-check for %d series...\n", len(seriesReclass))
-		members := map[string][]string{}
-		for _, s := range all {
-			if seriesReclass[s.Series] {
-				members[s.Series] = append(members[s.Series], s.Ticker)
+
+	walk := func(cursor string) (string, bool, error) {
+		params := url.Values{}
+		params.Set("limit", "1000")
+		params.Set("status", "open")
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		var body []byte
+		var err error
+		for attempt := 0; attempt < 4; attempt++ {
+			body, err = client.authedGet("/markets", params)
+			if err == nil {
+				break
 			}
+			fmt.Fprintf(os.Stderr, "gather page retry: %v\n", err)
+			time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
 		}
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		ch := make(chan string)
-		marketRules := map[string]string{}
-		for w := 0; w < 4; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for t := range ch {
-					body, err := client.authedGet("/markets/"+t, nil)
-					if err != nil {
-						continue
-					}
-					var mr struct {
-						Market struct {
-							RulesPrimary string `json:"rules_primary"`
-						} `json:"market"`
-					}
-					if json.Unmarshal(body, &mr) == nil {
-						mu.Lock()
-						marketRules[t] = mr.Market.RulesPrimary
-						mu.Unlock()
-					}
-				}
-			}()
+		if err != nil {
+			return "", false, err
 		}
-		for _, ms := range members {
-			for _, t := range ms {
-				ch <- t
+		var mr MarketsResp
+		if err := json.Unmarshal(body, &mr); err != nil {
+			return "", false, err
+		}
+		for _, m := range mr.Markets {
+			scanned++
+			if !marketTraded(m) {
+				continue
 			}
-		}
-		close(ch)
-		wg.Wait()
-
-		for i, s := range all {
-			if r, ok := marketRules[s.Ticker]; ok {
-				det, winner := parseDeterministic(r)
-				all[i] = classify(BookInfo{
-					Ticker: s.Ticker, YesBid: s.YesBid, NoBid: s.NoBid,
-					YesSize: s.YesSize, NoSize: s.NoSize,
-				}, det, winner, r)
+			bi := m.toBookInfo()
+			det, winner := parseDeterministic(m.Rules)
+			mu.Lock()
+			all[m.Ticker] = classify(bi, det, winner, m.Rules)
+			if !tickerSeen[m.Ticker] {
+				tickerSeen[m.Ticker] = true
+				tickers = append(tickers, m.Ticker)
 			}
+			mu.Unlock()
 		}
+		return mr.Cursor, mr.Cursor == "", nil
 	}
 
-	// counts by class
+	// Walk with periodic partial flushes.
+	cursor := ""
+	done := false
+	for !done {
+		var err error
+		var last bool
+		cursor, last, err = walk(cursor)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "gather:", err)
+			break
+		}
+		done = last
+		if scanned%o.streamEvery < 1000 || time.Since(lastFlush) >= time.Duration(o.streamEveryS)*time.Second {
+			flush()
+			lastFlush = time.Now()
+		}
+	}
+	flush()
+	_ = os.WriteFile(defaultKalshiHome()+"/data/tickers.json", mustJSON(tickers), 0644)
+	fmt.Printf("gathered %d traded markets in %s\n", len(tickers), time.Since(t0).Round(time.Second))
+
+	// Refinement pass: real orderbooks for depth/liquidity, then final classify.
+	if len(tickers) > 0 {
+		books := sweepBooks(client, tickers, o.workers)
+		booksCount = len(books)
+		for t, bi := range books {
+			mu.Lock()
+			old := all[t]
+			var rules string
+			if old != nil {
+				rules = old.RuleExcerpt
+			}
+			det, winner := parseDeterministic(rules)
+			all[t] = classify(bi, det, winner, rules)
+			mu.Unlock()
+		}
+		flush()
+	}
+
+	// Final counts + write.
 	counts := map[string]int{}
 	for _, s := range all {
 		counts[s.SchemaClass]++
@@ -937,19 +1038,28 @@ func runSchemaMode(client *Client, o schemaOpts) {
 		fmt.Printf("  %-12s %d\n", c, counts[c])
 	}
 
-	// narrow
 	f := ProbFilter{
 		MinLiquidity:   o.minLiq,
 		MinDepth:       float64(o.minDepth),
 		OnlyActionable: o.actionableOnly,
 		MaxPerSeries:   o.maxPerSeries,
 	}
-	shortlist := Narrow(all, f)
-
-	fmt.Printf("\n=== NARROWED ACTION LIST (%d) ===\n", len(shortlist))
-	for i, s := range shortlist {
+	shortlist := make([]*ProbabilitySchema, 0, len(all))
+	for _, s := range all {
+		shortlist = append(shortlist, s)
+	}
+	final := Narrow(shortlist, f)
+	out := map[string]any{
+		"generated": time.Now().UTC().Format(time.RFC3339),
+		"scanned":   scanned,
+		"books":     booksCount,
+		"shortlist": final,
+	}
+	os.WriteFile(o.out, mustJSON(out), 0644)
+	fmt.Printf("\n=== NARROWED ACTION LIST (%d) ===\n", len(final))
+	for i, s := range final {
 		if i >= 40 {
-			fmt.Printf("  ... and %d more\n", len(shortlist)-40)
+			fmt.Printf("  ... and %d more\n", len(final)-40)
 			break
 		}
 		fmt.Printf("  [%-11s] %-52s liq=%5.1f depth=%9.0f", s.SchemaClass, s.Ticker, s.LiquidityScore, s.YesSize+s.NoSize)
@@ -961,16 +1071,7 @@ func runSchemaMode(client *Client, o schemaOpts) {
 		}
 		fmt.Println()
 	}
-
-	// save full schema
-	out := map[string]any{
-		"generated": time.Now().UTC().Format(time.RFC3339),
-		"scanned":   len(tickers),
-		"books":     len(books),
-		"shortlist": shortlist,
-	}
-	os.WriteFile(o.out, mustJSON(out), 0644)
-	fmt.Printf("\nSaved %s\n", o.out)
+	fmt.Printf("Saved %s\n", o.out)
 }
 
 func mustJSON(v any) []byte {
