@@ -152,8 +152,8 @@ func (t *TUI) render() {
 	}
 
 	snap := t.space.Snapshot()
-	// Coarse clock so identical frames skip the wipe (anti-tearing).
-	uptime := time.Since(t.start).Round(5 * time.Second).String()
+	// Heartbeat clock: updates every second so the panel reads as alive.
+	uptime := time.Since(t.start).Round(time.Second).String()
 	sigsCount := len(snap["signals"].(map[string]EnrichedSignal))
 	booksCount := len(snap["books"].(map[string]BookSnapshot))
 

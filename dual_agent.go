@@ -388,9 +388,9 @@ func runDualAgentMode(o dualAgentOpts) {
 	go feedHub.Run(ctx)
 	go executor.Run(ctx)
 
-	// Live bank ledger: refresh account balance + portfolio every 20s and
-	// publish into the shared space for the TUI.
-	go ledgerPoller(ctx, space, client, 20*time.Second)
+	// Live bank ledger: refresh account balance + portfolio every 1s so the
+	// TUI ledger ticks like the rest of the heartbeat.
+	go ledgerPoller(ctx, space, client, time.Second)
 
 	if o.vectorInfer {
 		var store VectorStore
