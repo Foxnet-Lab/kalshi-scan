@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -118,6 +119,23 @@ func (b *LiveBook) bestBid(side string) (float64, string, float64) {
 	return best, bestRaw, bestSize
 }
 
+// BestLevels returns top-of-book for both sides. Kalshi orderbook streams are
+// bids-only books, so asks are implied: yes_ask = 1 - best_no_bid.
+func (b *LiveBook) BestLevels() (yesBid, noBid, yesAsk, noAsk, yesSize, noSize float64) {
+	yb, _, ysz := b.bestBid("yes")
+	nb, _, nsz := b.bestBid("no")
+	yesBid, noBid, yesSize, noSize = yb, nb, ysz, nsz
+	yesAsk = 1.0 - nb
+	noAsk = 1.0 - yb
+	if yesAsk < 0.0001 {
+		yesAsk = 0.0001
+	}
+	if noAsk < 0.0001 {
+		noAsk = 0.0001
+	}
+	return
+}
+
 func (b *LiveBook) depth(side string) (levels int, size float64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -171,6 +189,9 @@ type WSClient struct {
 	cmdID   int
 	writemu sync.Mutex
 	stats   WSStats
+	// OnBook, when set, is invoked after every snapshot/delta for a market so
+	// the engine can publish live books into the shared AgentSpace.
+	OnBook func(ticker string, book *LiveBook)
 }
 
 type WsConfig struct {
@@ -270,21 +291,7 @@ func (c *WSClient) Run(duration time.Duration) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
-			data, err := c.conn.ReadMessage()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "[WS] read:", err)
-				return
-			}
-			if os.Getenv("WS_DEBUG") != "" {
-				fmt.Fprintf(os.Stderr, "[WS RAW] %s\n", string(data))
-			}
-			var m Message
-			if err := json.Unmarshal(data, &m); err != nil {
-				continue
-			}
-			c.handle(m)
-		}
+		c.readLoop()
 	}()
 
 	// periodic stats / top-of-book
@@ -305,6 +312,54 @@ func (c *WSClient) Run(duration time.Duration) error {
 	}
 }
 
+// RunContext is the context-cancellable variant used by the engine's book hub.
+// It blocks until the connection drops (returning the error for the caller to
+// retry) or ctx is cancelled (returning nil).
+func (c *WSClient) RunContext(ctx context.Context) error {
+	if err := c.connect(); err != nil {
+		return err
+	}
+	defer c.conn.Close()
+
+	if err := c.subscribe(c.cfg.Channels, c.cfg.Tickers, c.cfg.Interval); err != nil {
+		return err
+	}
+	fmt.Printf("[WS] subscribed channels=%v markets=%d interval=%dms\n",
+		c.cfg.Channels, len(c.cfg.Tickers), c.cfg.Interval)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.readLoop()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-done:
+		return fmt.Errorf("connection closed")
+	}
+}
+
+// readLoop consumes WS frames until the connection fails.
+func (c *WSClient) readLoop() {
+	for {
+		data, err := c.conn.ReadMessage()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "[WS] read:", err)
+			return
+		}
+		if os.Getenv("WS_DEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "[WS RAW] %s\n", string(data))
+		}
+		var m Message
+		if err := json.Unmarshal(data, &m); err != nil {
+			continue
+		}
+		c.handle(m)
+	}
+}
+
 func (c *WSClient) handle(m Message) {
 	switch m.Type {
 	case "orderbook_snapshot":
@@ -321,6 +376,9 @@ func (c *WSClient) handle(m Message) {
 		c.stats.mu.Lock()
 		c.stats.snapshots++
 		c.stats.mu.Unlock()
+		if c.OnBook != nil {
+			c.OnBook(s.MarketTicker, book)
+		}
 
 	case "orderbook_delta":
 		var d DeltaMsg
@@ -341,6 +399,9 @@ func (c *WSClient) handle(m Message) {
 		c.stats.mu.Lock()
 		c.stats.deltas++
 		c.stats.mu.Unlock()
+		if c.OnBook != nil {
+			c.OnBook(d.MarketTicker, book)
+		}
 
 	case "ok", "subscribed", "unsubscribed":
 		c.stats.mu.Lock()

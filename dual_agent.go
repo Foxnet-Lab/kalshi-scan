@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -23,6 +24,7 @@ type dualAgentOpts struct {
 	maxDailyLoss    float64
 	maxResting      int
 	killAfterLosses int
+	wsBooks         bool
 	tui             bool
 	vectorInfer     bool
 	vectorStore     string
@@ -103,6 +105,51 @@ func targetsFromSchema(schemaPath string) ([]TargetMarket, error) {
 	return targets, nil
 }
 
+// wsURLForBase converts an HTTPS trade API base into the WS endpoint.
+// Base "https://api.elections.kalshi.com/trade-api/v2" ->
+// "wss://api.elections.kalshi.com/trade-api/ws/v2".
+func wsURLForBase(base string) string {
+	u := strings.TrimSuffix(base, "/")
+	if strings.HasSuffix(u, "/v2") {
+		u = u[:len(u)-3] // drop "/v2"
+	}
+	if !strings.Contains(u, "/ws") {
+		u += "/ws"
+	}
+	u += "/v2"
+	u = strings.Replace(u, "https://", "wss://", 1)
+	u = strings.Replace(u, "http://", "ws://", 1)
+	return u
+}
+
+// tickerList returns the distinct target tickers configured for this run
+// (schema-driven and/or explicit ticker file).
+func (o dualAgentOpts) tickerList() []string {
+	seen := map[string]bool{}
+	var out []string
+	if o.schemaTargets != "" {
+		if ts, err := targetsFromSchema(o.schemaTargets); err == nil {
+			for _, t := range ts {
+				if !seen[t.Ticker] {
+					seen[t.Ticker] = true
+					out = append(out, t.Ticker)
+				}
+			}
+		}
+	}
+	if o.targetFile != "" {
+		if ts, err := loadTargets(o.targetFile, ""); err == nil {
+			for _, t := range ts {
+				if !seen[t.Ticker] {
+					seen[t.Ticker] = true
+					out = append(out, t.Ticker)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // runDualAgentMode wires the Research Agent and Execution Agent together through AgentSpace.
 func runDualAgentMode(o dualAgentOpts) {
 	// fmt.Println(...)
@@ -176,6 +223,25 @@ func runDualAgentMode(o dualAgentOpts) {
 
 	// Seed the shared space synchronously so the executor has data at t=0.
 	feedHub.PollAllOnce()
+
+	// Real-time orderbooks over WS: the executor reads live books from the
+	// shared space instead of REST-polling each ticker every second.
+	var wsHub *WSBookHub
+	if o.wsBooks && len(o.tickerList()) > 0 && o.keyID != "" {
+		wsURL := wsURLForBase(o.baseURL)
+		wsHub = NewWSBookHub(space, WsConfig{
+			WSURL:      wsURL,
+			APIKeyID:   o.keyID,
+			KeyPath:    o.keyPath,
+			Tickers:    o.tickerList(),
+			Channels:   []string{"orderbook_delta"},
+			Interval:   0,
+			StatsEvery: 30 * time.Second,
+		})
+		go wsHub.Run(ctx)
+		fmt.Printf("[WS-BOOKS] live orderbook streaming enabled for %d markets via %s\n",
+			len(o.tickerList()), wsURL)
+	}
 
 	// Optional live dashboard. Renders at the bottom of the terminal without
 	// touching the log stream; silently disabled on non-TTY or --tui=false.

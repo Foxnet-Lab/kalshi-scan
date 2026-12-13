@@ -309,6 +309,7 @@ func main() {
 	agentSpaceFile := flag.String("space-file", defaultKalshiHome()+"/data/agent_space.json", "file path for common agent space state")
 	tuiEnabled := flag.Bool("tui", true, "dual-agent: render live dashboard at the bottom of the terminal (auto-disables on non-TTY)")
 	schemaTargets := flag.String("targets-from-schema", "", "use GUARANTEED/TIGHT markets from schema JSON as targets")
+	wsBooks := flag.Bool("ws-books", true, "dual-agent: stream live orderbooks over WebSocket instead of REST polling")
 	maxOrderSize := flag.Float64("max-order-size", 10, "max contracts per order (executor)")
 	execMinEdge := flag.Float64("exec-min-edge", 0.03, "executor minimum edge to place (0.03 = 3c)")
 	maxDailyLoss := flag.Float64("max-daily-loss", 25.0, "executor: stop trading for the day after this much potential loss exposure (USD)")
@@ -397,6 +398,7 @@ func main() {
 			maxDailyLoss:    *maxDailyLoss,
 			maxResting:      *maxRestingOrders,
 			killAfterLosses: *killAfterLosses,
+			wsBooks:         *wsBooks,
 			vectorInfer:     *vectorInfer,
 			vectorStore:     *vectorStore,
 			vectorK:         *vectorK,

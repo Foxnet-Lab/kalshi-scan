@@ -180,7 +180,7 @@ func (c *Client) CancelOrder(orderID, ticker string) error {
 // Used by the executor's real-cash gate before placing any order.
 func (c *Client) MarketExists(ticker string) (bool, error) {
 	params := url.Values{}
-	params.Set("ticker", ticker)
+	params.Set("tickers", ticker)
 	body, err := c.authedGet("/markets", params)
 	if err != nil {
 		return false, err
