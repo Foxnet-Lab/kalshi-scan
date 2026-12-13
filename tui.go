@@ -126,6 +126,7 @@ func NewTUI(space *AgentSpace, store VectorStore, enabled bool) *TUI {
 		done:     make(chan struct{}),
 		enabled:  enabled,
 		fd:       int(os.Stdout.Fd()),
+		page:     1, // page 1 = dashboard (default), 2 = live agent output
 		redraw:   make(chan struct{}, 1),
 		keysDone: make(chan struct{}),
 	}
@@ -482,12 +483,10 @@ func (t *TUI) render() {
 	// the top rows scroll out (overflow) and each repaint churns the scrollback
 	// (flicker). Start with the panels, then trim the event tail (lowest value)
 	// until the whole dashboard fits.
-	t.mu.Lock()
-	curPage := t.page
-	t.mu.Unlock()
+	curPage := t.page // page is written from the key goroutine via setPage (guarded); render already holds t.mu
 
 	var outFinal string
-	if curPage == 1 {
+	if curPage == 2 {
 		outFinal = renderAgentOutputPage(w-6, h, agentLog.snapshot(400))
 	} else {
 		trimNext := false // drop the Next Close panel last (it's the most useful)
