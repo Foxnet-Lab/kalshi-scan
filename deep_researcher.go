@@ -514,12 +514,68 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context, series string, l
 
 	// Sunrise/sunset at the market's region when known, else reference DC.
 	sunLat, sunLon := 38.9, -77.03
-	sunName := "region"
 	if lat != 0 || lon != 0 {
 		sunLat, sunLon = lat, lon
-		sunName = "market"
 	}
-	_ = sunName
+
+	// Region-local lines are the most market-relevant, so they go FIRST and
+	// survive the observation truncation (flaky upstreams just drop a line).
+	var region []string
+
+	// Whole-sky solar / weather at the market's region (Open-Meteo, no key)
+	var w struct {
+		Current struct {
+			Temp    float64 `json:"temperature_2m"`
+			Wind    float64 `json:"wind_speed_10m"`
+			Precip  float64 `json:"precipitation"`
+			Weather int     `json:"weather_code"`
+		} `json:"current"`
+	}
+	wURL := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&current=temperature_2m,precipitation,weather_code,wind_speed_10m&temperature_unit=fahrenheit", sunLat, sunLon)
+	if err := d.getJSON(ctx, wURL, &w); err == nil {
+		region = append(region, fmt.Sprintf("region weather: %.1fF wind %.0fmph precip %.2fmm code %d",
+			w.Current.Temp, w.Current.Wind, w.Current.Precip, w.Current.Weather))
+	}
+
+	// Sunrise/sunset at the market's region (reference DC fallback).
+	var sun struct {
+		Results struct {
+			Sunrise string `json:"sunrise"`
+			Sunset  string `json:"sunset"`
+		} `json:"results"`
+	}
+	sunURL := fmt.Sprintf("https://api.sunrise-sunset.org/json?lat=%.2f&lng=%.2f&formatted=0", sunLat, sunLon)
+	if err := d.getJSON(ctx, sunURL, &sun); err == nil {
+		region = append(region, fmt.Sprintf("sunrise %s sunset %s (%.1f,%.1f)", shortISO(sun.Results.Sunrise), shortISO(sun.Results.Sunset), sunLat, sunLon))
+	}
+
+	// NOAA alert headline count for the market region (point-based, no key).
+	alURL := fmt.Sprintf("https://api.weather.gov/alerts/active?point=%.2f,%.2f", sunLat, sunLon)
+	var al struct {
+		Features []struct {
+			Props struct {
+				Event string `json:"event"`
+				Area  string `json:"areaDesc"`
+			} `json:"properties"`
+		} `json:"features"`
+	}
+	if err := d.getJSON(ctx, alURL, &al); err == nil {
+		types := map[string]bool{}
+		for _, f := range al.Features {
+			if f.Props.Event != "" {
+				types[f.Props.Event] = true
+			}
+		}
+		if len(types) > 0 {
+			parts := make([]string, 0, len(types))
+			for k := range types {
+				parts = append(parts, k)
+			}
+			sort.Strings(parts)
+			region = append(region, fmt.Sprintf("NWS alerts at (%.1f,%.1f): %d (%s)", sunLat, sunLon, len(al.Features), strings.Join(parts, ", ")))
+		}
+	}
+	out = append(out, region...)
 
 	// ISS position (open-notify, no key)
 	var iss struct {
@@ -561,7 +617,8 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context, series string, l
 		}
 	}
 
-	// Active wildfire events (NASA EONET, no key)
+	// Active wildfire events (NASA EONET, no key) — keep short so region
+	// weather stays visible in the researcher box.
 	var fire struct {
 		Events []struct {
 			Title string `json:"title"`
@@ -569,64 +626,10 @@ func (d *DeepResearcher) globalEnvironment(ctx context.Context, series string, l
 	}
 	if err := d.getJSON(ctx, "https://eonet.gsfc.nasa.gov/api/v3/events?category=wildfires&limit=5", &fire); err == nil {
 		for i, ev := range fire.Events {
-			if i >= 3 {
+			if i >= 2 {
 				break
 			}
 			out = append(out, "FIRE "+ev.Title)
-		}
-	}
-
-	// Sunrise/sunset at the market's region (reference DC fallback).
-	var sun struct {
-		Results struct {
-			Sunrise string `json:"sunrise"`
-			Sunset  string `json:"sunset"`
-		} `json:"results"`
-	}
-	sunURL := fmt.Sprintf("https://api.sunrise-sunset.org/json?lat=%.2f&lng=%.2f&formatted=0", sunLat, sunLon)
-	if err := d.getJSON(ctx, sunURL, &sun); err == nil {
-		out = append(out, fmt.Sprintf("sunrise %s sunset %s (%.1f,%.1f)", shortISO(sun.Results.Sunrise), shortISO(sun.Results.Sunset), sunLat, sunLon))
-	}
-
-	// Whole-sky solar / weather at the market's region (Open-Meteo, no key)
-	var w struct {
-		Current struct {
-			Temp    float64 `json:"temperature_2m"`
-			Wind    float64 `json:"wind_speed_10m"`
-			Precip  float64 `json:"precipitation"`
-			Weather int     `json:"weather_code"`
-		} `json:"current"`
-	}
-	wURL := fmt.Sprintf("https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&current=temperature_2m,precipitation,weather_code,wind_speed_10m&temperature_unit=fahrenheit", sunLat, sunLon)
-	if err := d.getJSON(ctx, wURL, &w); err == nil {
-		out = append(out, fmt.Sprintf("region weather: %.1fF wind %.0fmph precip %.2fmm code %d",
-			w.Current.Temp, w.Current.Wind, w.Current.Precip, w.Current.Weather))
-	}
-
-	// NOAA alert headline count for the market region (point-based, no key).
-	alURL := fmt.Sprintf("https://api.weather.gov/alerts/active?point=%.2f,%.2f", sunLat, sunLon)
-	var al struct {
-		Features []struct {
-			Props struct {
-				Event string `json:"event"`
-				Area  string `json:"areaDesc"`
-			} `json:"properties"`
-		} `json:"features"`
-	}
-	if err := d.getJSON(ctx, alURL, &al); err == nil {
-		types := map[string]bool{}
-		for _, f := range al.Features {
-			if f.Props.Event != "" {
-				types[f.Props.Event] = true
-			}
-		}
-		if len(types) > 0 {
-			parts := make([]string, 0, len(types))
-			for k := range types {
-				parts = append(parts, k)
-			}
-			sort.Strings(parts)
-			out = append(out, fmt.Sprintf("NWS alerts at (%.1f,%.1f): %d (%s)", sunLat, sunLon, len(al.Features), strings.Join(parts, ", ")))
 		}
 	}
 
