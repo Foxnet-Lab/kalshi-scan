@@ -34,6 +34,8 @@ type ExecutionAgent struct {
 	riskLockReason    string
 	lastBalanceCheck  time.Time
 	lastBalance       *BalanceInfo
+	verified          map[string]bool
+	unverified        map[string]bool
 }
 
 // NewExecutionAgent creates an orderbook parser and betting executor.
@@ -51,6 +53,8 @@ func NewExecutionAgent(space *AgentSpace, client *Client, dryRun bool) *Executio
 		dayStart:         time.Now().UTC(),
 		maxRestingOrders: 20,
 		killAfterLosses:  10,
+		verified:         make(map[string]bool),
+		unverified:       make(map[string]bool),
 	}
 }
 
@@ -61,6 +65,8 @@ func (ea *ExecutionAgent) Run(ctx context.Context) {
 
 	ticker := time.NewTicker(ea.pollInterval)
 	defer ticker.Stop()
+	reconTicker := time.NewTicker(30 * time.Second)
+	defer reconTicker.Stop()
 
 	for {
 		select {
@@ -68,9 +74,75 @@ func (ea *ExecutionAgent) Run(ctx context.Context) {
 			return
 		case ev := <-eventCh:
 			ea.handleAgentEvent(ev)
+		case <-reconTicker.C:
+			ea.reconcile()
 		case <-ticker.C:
 			ea.evaluateAllMarkets()
 			ea.manageRestingOrders()
+		}
+	}
+}
+
+// reconcile syncs AgentSpace order state with exchange reality (live mode):
+// resting orders missing from the exchange are marked CANCELLED, fill counts
+// are updated, and new fills accrue against the daily risk budget.
+func (ea *ExecutionAgent) reconcile() {
+	if ea.dryRun || ea.client == nil {
+		return
+	}
+	open, err := ea.client.GetOpenOrders("")
+	if err != nil {
+		fmt.Printf("[EXECUTOR] reconcile: open orders unavailable: %v\n", err)
+		return
+	}
+	exchangeResting := make(map[string]OpenOrder, len(open))
+	for _, o := range open {
+		exchangeResting[o.OrderID] = o
+	}
+
+	for _, order := range ea.space.GetActiveOrders() {
+		if strings.HasPrefix(order.OrderID, "sim_") {
+			continue
+		}
+		ex, ok := exchangeResting[order.OrderID]
+		if !ok {
+			// Exchange no longer shows it resting: either filled or cancelled there.
+			fills, err := ea.client.GetFills(order.Ticker)
+			if err == nil {
+				var filled float64
+				for _, f := range fills {
+					if f.OrderID == order.OrderID {
+						filled += f.Count
+					}
+				}
+				if filled >= order.Count {
+					loss := order.PriceDollars * filled
+					if order.TargetContract == "no" {
+						loss = (1.0 - order.PriceDollars) * filled
+					}
+					ea.dailyRiskUsed += loss
+					ea.space.UpdateOrderStatus(order.OrderID, "FILLED", filled)
+					fmt.Printf("[EXECUTOR] Reconcile: %s FILLED %.0f (exposure used %.2f/%.2f)\n",
+						order.OrderID, filled, ea.dailyRiskUsed, ea.maxDailyLoss)
+				} else if filled > 0 {
+					ea.space.UpdateOrderStatus(order.OrderID, "PARTIAL", filled)
+					fmt.Printf("[EXECUTOR] Reconcile: %s partial fill %.0f/%.0f\n", order.OrderID, filled, order.Count)
+				} else {
+					ea.space.UpdateOrderStatus(order.OrderID, "CANCELLED", 0)
+					fmt.Printf("[EXECUTOR] Reconcile: %s vanished from exchange -> CANCELLED\n", order.OrderID)
+				}
+			}
+			continue
+		}
+		if ex.FillCount > 0 && ex.FillCount != order.FillCount {
+			loss := order.PriceDollars * ex.FillCount
+			if order.TargetContract == "no" {
+				loss = (1.0 - order.PriceDollars) * ex.FillCount
+			}
+			ea.dailyRiskUsed += loss
+			ea.space.UpdateOrderStatus(order.OrderID, order.Status, ex.FillCount)
+			fmt.Printf("[EXECUTOR] Reconcile: %s fill_count now %.0f (exposure used %.2f/%.2f)\n",
+				order.OrderID, ex.FillCount, ea.dailyRiskUsed, ea.maxDailyLoss)
 		}
 	}
 }
@@ -106,6 +178,13 @@ func (ea *ExecutionAgent) evaluateAllMarkets() {
 func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 	sig, ok := ea.space.GetSignal(ticker)
 	if !ok || sig.Action != ActionActive {
+		return
+	}
+
+	// REAL-CASH GATE: only trade tickers verified to exist on the production
+	// exchange. Research-only prototype targets feed the inference agent but
+	// never receive orders.
+	if !ea.verifiedTicker(ticker) {
 		return
 	}
 
@@ -290,6 +369,35 @@ func (ea *ExecutionAgent) placeOrder(ticker, side, contract string, priceDollars
 	}
 	ea.space.TrackOrder(managed)
 	_ = ea.space.SaveToFile()
+}
+
+// verifiedTicker returns true if the ticker was confirmed to exist on the
+// production exchange. Results are cached; misses are re-checked at most once
+// per run so a temporarily rate-limited lookup does not permanently blacklist.
+func (ea *ExecutionAgent) verifiedTicker(ticker string) bool {
+	if ea.verified[ticker] {
+		return true
+	}
+	if ea.unverified[ticker] {
+		return false
+	}
+	if ea.client == nil {
+		// Dry-run without a client: keep the prototype flowing.
+		ea.verified[ticker] = true
+		return true
+	}
+	exists, err := ea.client.MarketExists(ticker)
+	if err != nil {
+		fmt.Printf("[EXECUTOR][RISK] ticker verification unavailable for %s: %v (refusing to trade)\n", ticker, err)
+		return false
+	}
+	if exists {
+		ea.verified[ticker] = true
+		return true
+	}
+	ea.unverified[ticker] = true
+	fmt.Printf("[EXECUTOR][RISK] %s not found on production exchange: research-only, no orders\n", ticker)
+	return false
 }
 
 // currentBalance returns the cached account balance, refreshing at most every 30s.

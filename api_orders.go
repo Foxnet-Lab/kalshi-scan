@@ -175,3 +175,92 @@ func (c *Client) CancelOrder(orderID, ticker string) error {
 	_, err := c.authedDelete(path, params)
 	return err
 }
+
+// MarketExists reports whether a market ticker is live on the exchange.
+// Used by the executor's real-cash gate before placing any order.
+func (c *Client) MarketExists(ticker string) (bool, error) {
+	params := url.Values{}
+	params.Set("ticker", ticker)
+	body, err := c.authedGet("/markets", params)
+	if err != nil {
+		return false, err
+	}
+	var mr struct {
+		Markets []struct {
+			Ticker string `json:"ticker"`
+			Status string `json:"status"`
+		} `json:"markets"`
+	}
+	if err := json.Unmarshal(body, &mr); err != nil {
+		return false, err
+	}
+	for _, m := range mr.Markets {
+		if m.Ticker == ticker {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// FillRecord is one execution against a resting order.
+type FillRecord struct {
+	TradeID     string  `json:"trade_id"`
+	OrderID     string  `json:"order_id"`
+	Ticker      string  `json:"ticker"`
+	Side        string  `json:"side"`
+	Price       float64 `json:"price,string"`
+	Count       float64 `json:"count,string"`
+	CreatedTime string  `json:"created_time"`
+}
+
+// GetFills returns executed fills for the account, optionally filtered by ticker.
+func (c *Client) GetFills(ticker string) ([]FillRecord, error) {
+	params := url.Values{}
+	params.Set("limit", "500")
+	if ticker != "" {
+		params.Set("ticker", ticker)
+	}
+	body, err := c.authedGet("/portfolio/fills", params)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Fills  []FillRecord `json:"fills"`
+		Cursor string       `json:"cursor"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Fills, nil
+}
+
+// OpenOrder mirrors the subset of an order we need for reconciliation.
+type OpenOrder struct {
+	OrderID   string  `json:"order_id"`
+	Ticker    string  `json:"ticker"`
+	Status    string  `json:"status"`
+	Count     float64 `json:"count,string"`
+	FillCount float64 `json:"fill_count,string"`
+}
+
+// GetOpenOrders returns currently resting orders from the exchange.
+func (c *Client) GetOpenOrders(ticker string) ([]OpenOrder, error) {
+	params := url.Values{}
+	params.Set("limit", "500")
+	params.Set("status", "resting")
+	if ticker != "" {
+		params.Set("ticker", ticker)
+	}
+	body, err := c.authedGet("/portfolio/orders", params)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Orders []OpenOrder `json:"orders"`
+		Cursor string      `json:"cursor"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Orders, nil
+}

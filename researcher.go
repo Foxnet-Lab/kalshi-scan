@@ -26,6 +26,12 @@ type TargetMarket struct {
 	Rules      string
 	Feed       string // feed ID to drive this market (see feeds.go); empty = legacy category evaluator
 	FeedKey    string // feed key, e.g. "BTC", "KJFK", "CPI", "NY"
+
+	// ResearchOnly marks prototype feed targets whose tickers are not verified
+	// to exist on the production exchange. Research publishes signals for them;
+	// the executor refuses to trade them. Never set this false unless the
+	// ticker has been confirmed real on the production API.
+	ResearchOnly bool
 }
 
 // ResearchAgent constantly monitors live real-world inputs and publishes heightened odds.
