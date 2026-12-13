@@ -4,35 +4,130 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"time"
 )
 
-// WSBookHub streams live orderbook data for the research targets over the
-// Kalshi orderbook WebSocket and publishes compacted BookSnapshots into the
-// shared AgentSpace. The executor and inference agent then read real-time
-// books instead of REST-polling, and the hub never invents a quote.
+// WSBookHub streams live orderbooks over one persistent WebSocket connection
+// and keeps a hub-owned buffer (survives reconnects) that the executor and
+// inference read from directly. It resubscribes incrementally on a live
+// connection — no teardown — and never invents a quote.
 type WSBookHub struct {
-	space  *AgentSpace
-	cfg    WsConfig
-	client *WSClient
-	// lastPub throttles per-ticker writes during high-frequency delta bursts.
-	mu      sync.Mutex
+	space *AgentSpace
+	cfg   WsConfig
+	mu    sync.Mutex
+	// buffer is the hub-owned live book per ticker; it outlives any single
+	// WS connection so a reconnect does not drop the stream.
+	buffer map[string]*LiveBook
+	// desired is the full set of tickers we want streamed.
+	desired map[string]bool
+	client  *WSClient
 	lastPub map[string]time.Time
-	started bool
 }
 
 func NewWSBookHub(space *AgentSpace, cfg WsConfig) *WSBookHub {
 	return &WSBookHub{
 		space:   space,
 		cfg:     cfg,
+		buffer:  map[string]*LiveBook{},
+		desired: map[string]bool{},
 		lastPub: map[string]time.Time{},
 	}
 }
 
-// Run connects, subscribes to orderbook deltas for the configured tickers, and
-// publishes books until ctx is cancelled. Reconnects on failure or on
-// AddTickers (which closes the live connection to force a resubscribe).
+// SetTickers replaces the streamed set and resubscribes on the live
+// connection when possible (no reconnect). Empty list keeps the socket open
+// so adds later are instant.
+func (h *WSBookHub) SetTickers(tickers []string) {
+	h.mu.Lock()
+	n := 0
+	for _, t := range tickers {
+		if t == "" {
+			continue
+		}
+		h.desired[t] = true
+		n++
+	}
+	list := h.tickerListLocked()
+	h.mu.Unlock()
+	h.resubscribe(list)
+	if n > 0 {
+		fmt.Printf("[WS-BOOKS] stream set -> %d markets (buffered)\n", len(list))
+	}
+}
+
+// AddTickers adds markets to the stream incrementally.
+func (h *WSBookHub) AddTickers(tickers []string) {
+	h.mu.Lock()
+	added := 0
+	for _, t := range tickers {
+		if t == "" || h.desired[t] {
+			continue
+		}
+		h.desired[t] = true
+		added++
+	}
+	list := h.tickerListLocked()
+	h.mu.Unlock()
+	h.resubscribe(list)
+	if added > 0 {
+		fmt.Printf("[WS-BOOKS] stream +%d -> %d markets (buffered)\n", added, len(list))
+	}
+}
+
+// RemoveTickers drops markets from the stream (schema targets that expired).
+func (h *WSBookHub) RemoveTickers(tickers []string) {
+	h.mu.Lock()
+	for _, t := range tickers {
+		delete(h.desired, t)
+		delete(h.buffer, t)
+	}
+	list := h.tickerListLocked()
+	h.mu.Unlock()
+	h.resubscribe(list)
+}
+
+func (h *WSBookHub) tickerListLocked() []string {
+	out := make([]string, 0, len(h.desired))
+	for t := range h.desired {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (h *WSBookHub) TickerCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.desired)
+}
+
+// resubscribe pushes the full current set to the live connection. Kalshi's
+// subscribe is replace-on-same-channel, so sending the merged list adjusts the
+// stream without disconnecting. No-op when there is no live client.
+func (h *WSBookHub) resubscribe(list []string) {
+	h.mu.Lock()
+	c := h.client
+	h.mu.Unlock()
+	if c == nil {
+		return
+	}
+	c.writemu.Lock()
+	defer c.writemu.Unlock()
+	cmd := WSCommand{ID: c.nextID(), Cmd: "subscribe", Params: map[string]interface{}{
+		"channels":       h.cfg.Channels,
+		"market_tickers": list,
+	}}
+	if h.cfg.Interval > 0 {
+		cmd.Params["update_interval_ms"] = h.cfg.Interval
+	}
+	if err := c.conn.WriteJSON(cmd); err != nil {
+		fmt.Fprintf(os.Stderr, "ws-books: resubscribe write: %v\n", err)
+	}
+}
+
+// Run keeps the persistent connection alive, subscribing to the desired set.
 func (h *WSBookHub) Run(ctx context.Context) {
 	backoff := time.Second
 	for {
@@ -46,29 +141,34 @@ func (h *WSBookHub) Run(ctx context.Context) {
 			}
 			continue
 		}
+		h.mu.Lock()
 		h.client = c
+		list := h.tickerListLocked()
+		h.mu.Unlock()
+
 		c.OnBook = func(ticker string, book *LiveBook) {
-			h.mu.Lock()
-			if last, ok := h.lastPub[ticker]; ok && time.Since(last) < 200*time.Millisecond {
-				h.mu.Unlock()
-				return
-			}
-			h.lastPub[ticker] = time.Now()
-			h.mu.Unlock()
-			h.publish(ticker, book)
+			h.ingest(ticker, book)
 		}
-		err = c.RunContext(ctx)
+
+		// Subscribe with whatever we already want.
+		if err := c.RunContextWithSubscribe(ctx, h.cfg.Channels, list, h.cfg.Interval); err != nil {
+			fmt.Fprintf(os.Stderr, "ws-books: %v\n", err)
+		}
+		// A changed set during the connection may have been lost if we
+		// reconnected; push the current desired set to the fresh conn.
+		h.mu.Lock()
+		cur := h.tickerListLocked()
+		h.mu.Unlock()
+		if len(cur) > 0 && !sameStrings(cur, list) {
+			h.resubscribe(cur)
+		}
+
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		if err == nil {
-			// Connection closed without error (e.g. AddTickers): resubscribe.
-			fmt.Fprintf(os.Stderr, "ws-books: resubscribing with %d tickers\n", len(h.cfg.Tickers))
-			continue
-		}
-		fmt.Fprintf(os.Stderr, "ws-books: %v; reconnecting in %v\n", err, backoff)
+		fmt.Fprintf(os.Stderr, "ws-books: reconnecting in %v (%d buffered)\n", backoff, h.TickerCount())
 		select {
 		case <-ctx.Done():
 			return
@@ -80,58 +180,110 @@ func (h *WSBookHub) Run(ctx context.Context) {
 	}
 }
 
-// publish converts the WS live book into a BookSnapshot and writes it to space.
-func (h *WSBookHub) publish(ticker string, book *LiveBook) {
-	yb, nb, ya, na, ysz, nsz := book.BestLevels()
-	if yb <= 0 && nb <= 0 {
-		return // no levels yet: nothing real to publish
+// ingest writes the delta into the hub buffer and (conflation-throttled) into
+// the shared AgentSpace so the executor/inference see a fresh book.
+func (h *WSBookHub) ingest(ticker string, lb *LiveBook) {
+	h.mu.Lock()
+	// Copy the live book look into the hub buffer (cheap: best levels+seq).
+	yb, nb, ya, na, ysz, nsz := lb.BestLevels()
+	snap := BookSnapshot{
+		Ticker: ticker,
 	}
-	now := time.Now().UTC()
-	h.space.UpdateBook(BookSnapshot{
-		Ticker:    ticker,
-		YesBid:    &yb,
-		NoBid:     &nb,
-		YesAsk:    &ya,
-		NoAsk:     &na,
-		YesDepth:  ysz,
-		NoDepth:   nsz,
-		UpdatedAt: now,
-	})
-}
+	if yb > 0 {
+		snap.YesBid = &yb
+	} else {
+		snap.YesBid = nil
+	}
+	if nb > 0 {
+		snap.NoBid = &nb
+	} else {
+		snap.NoBid = nil
+	}
+	snap.YesAsk = &ya
+	snap.NoAsk = &na
+	snap.YesDepth = ysz
+	snap.NoDepth = nsz
+	snap.UpdatedAt = time.Now().UTC()
 
-// AddTickers adds markets to the running orderbook stream. The existing WS
-// session was subscribed at start; new tickers trigger a reconnect so they are
-// picked up without restarting the engine. Safe to call concurrently.
-func (h *WSBookHub) AddTickers(tickers []string) {
-	seen := map[string]bool{}
-	for _, t := range h.cfg.Tickers {
-		seen[t] = true
+	// Maintain a raw LiveBook in the buffer too, surviving reconnects.
+	if h.buffer[ticker] == nil {
+		h.buffer[ticker] = NewLiveBook()
 	}
-	changed := false
-	for _, t := range tickers {
-		if !seen[t] {
-			seen[t] = true
-			h.cfg.Tickers = append(h.cfg.Tickers, t)
-			changed = true
-		}
+	raw := h.buffer[ticker]
+	raw.mu.Lock()
+	raw.Yes = map[string]float64{}
+	for k, v := range lb.Yes {
+		raw.Yes[k] = v
 	}
-	if !changed {
+	raw.No = map[string]float64{}
+	for k, v := range lb.No {
+		raw.No[k] = v
+	}
+	raw.Seq = lb.Seq
+	raw.Clock = lb.Clock
+	raw.UpdatedAt = time.Now()
+	raw.mu.Unlock()
+
+	// Conflation throttle for the space publish.
+	if last, ok := h.lastPub[ticker]; ok && time.Since(last) < 150*time.Millisecond {
+		h.mu.Unlock()
 		return
 	}
-	h.mu.Lock()
-	h.started = false // signal the Run loop (if in reconnect sleep) to reconnect
+	h.lastPub[ticker] = time.Now()
 	h.mu.Unlock()
-	// A running loop only notices after its current backoff; force it by
-	// closing the connection if one is live.
-	if h.client != nil && h.client.conn != nil {
-		_ = h.client.conn.Close()
-	}
-	fmt.Printf("[WS-BOOKS] added %d tickers to live stream\n", len(tickers))
+
+	h.space.UpdateBook(snap)
 }
 
-// Close tears down the WS connection if one is open.
-func (h *WSBookHub) Close() {
-	if h.client != nil && h.client.conn != nil {
-		_ = h.client.conn.Close()
+// GetBook returns the buffered live book for a ticker (nil if not streamed).
+func (h *WSBookHub) GetBook(ticker string) (*BookSnapshot, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	raw, ok := h.buffer[ticker]
+	if !ok {
+		return nil, false
 	}
+	yb, nb, ya, na, ysz, nsz := raw.BestLevels()
+	snap := &BookSnapshot{Ticker: ticker,
+		YesDepth: ysz, NoDepth: nsz, UpdatedAt: time.Now().UTC()}
+	if yb > 0 {
+		snap.YesBid = &yb
+	}
+	if nb > 0 {
+		snap.NoBid = &nb
+	}
+	ya2, na2 := ya, na
+	snap.YesAsk = &ya2
+	snap.NoAsk = &na2
+	return snap, true
+}
+
+// StreamedTickers returns the sorted desired set (for debugging/TUI).
+func (h *WSBookHub) StreamedTickers() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.tickerListLocked()
+}
+
+// Close tears the connection down.
+func (h *WSBookHub) Close() {
+	h.mu.Lock()
+	c := h.client
+	h.mu.Unlock()
+	if c != nil && c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
+// sameStrings reports whether two sorted string slices are equal.
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

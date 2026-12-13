@@ -47,12 +47,13 @@ type Level struct {
 }
 
 type LiveBook struct {
-	mu      sync.Mutex
-	Yes     map[string]float64
-	No      map[string]float64
-	Seq     int64
-	Clock   int64
-	Updates int64
+	mu        sync.Mutex
+	Yes       map[string]float64
+	No        map[string]float64
+	Seq       int64
+	Clock     int64
+	Updates   int64
+	UpdatedAt time.Time
 }
 
 func NewLiveBook() *LiveBook {
@@ -327,6 +328,27 @@ func (c *WSClient) RunContext(ctx context.Context) error {
 	fmt.Printf("[WS] subscribed channels=%v markets=%d interval=%dms\n",
 		c.cfg.Channels, len(c.cfg.Tickers), c.cfg.Interval)
 
+	return c.runContextLoop(ctx)
+}
+
+// RunContextWithSubscribe is RunContext but subscribes to an explicit ticker
+// list (used by WSBookHub so the buffered set drives the connection).
+func (c *WSClient) RunContextWithSubscribe(ctx context.Context, channels []string, tickers []string, interval int) error {
+	if err := c.connect(); err != nil {
+		return err
+	}
+	defer c.conn.Close()
+
+	if err := c.subscribe(channels, tickers, interval); err != nil {
+		return err
+	}
+	fmt.Printf("[WS] subscribed channels=%v markets=%d interval=%dms\n",
+		channels, len(tickers), interval)
+
+	return c.runContextLoop(ctx)
+}
+
+func (c *WSClient) runContextLoop(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

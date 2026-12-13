@@ -207,20 +207,27 @@ func proxySchemaReload(ctx context.Context, schemaPath string, seeded []TargetMa
 		if err != nil || len(ts) == 0 {
 			continue
 		}
+		// Keep the WS stream fed with the full current set (SetTickers is a
+		// replace, so removals are respected too). Researched targets stay in
+		// the researcher; the stream mirrors the live schema.
+		var all []string
 		var fresh []string
 		for _, t := range ts {
-			if t.Ticker == "" || seen[t.Ticker] {
+			if t.Ticker == "" {
 				continue
 			}
-			seen[t.Ticker] = true
-			researcher.AddTarget(t)
-			fresh = append(fresh, t.Ticker)
+			all = append(all, t.Ticker)
+			if !seen[t.Ticker] {
+				seen[t.Ticker] = true
+				researcher.AddTarget(t)
+				fresh = append(fresh, t.Ticker)
+			}
+		}
+		if len(all) > 0 && wsHub != nil {
+			wsHub.SetTickers(all)
 		}
 		if len(fresh) > 0 {
-			if wsHub != nil {
-				wsHub.AddTickers(fresh)
-			}
-			fmt.Printf("[SCHEMA-RELOAD] +%d new tradeable targets from progressive sync: %v\n", len(fresh), fresh)
+			fmt.Printf("[SCHEMA-RELOAD] +%d new targets from progressive sync (stream=%d)\n", len(fresh), len(all))
 		}
 	}
 }
@@ -346,9 +353,14 @@ func runDualAgentMode(o dualAgentOpts) {
 			Interval:   0,
 			StatsEvery: 30 * time.Second,
 		})
+		// Seed the buffered stream with the current target set so books flow
+		// at t=0; the schema reloader keeps it growing as the sweep lands.
+		if list := o.tickerList(); len(list) > 0 {
+			wsHub.SetTickers(list)
+		}
 		go wsHub.Run(ctx)
-		fmt.Printf("[WS-BOOKS] live orderbook streaming enabled for %d markets via %s\n",
-			len(o.tickerList()), wsURL)
+		fmt.Printf("[WS-BOOKS] live orderbook stream enabled, seed=%d markets via %s (buffered)\n",
+			wsHub.TickerCount(), wsURL)
 	}
 
 	// Progressive schema sync: while the schema sweep walks the board, new
@@ -357,6 +369,9 @@ func runDualAgentMode(o dualAgentOpts) {
 	if o.schemaTargets != "" {
 		go proxySchemaReload(ctx, o.schemaTargets, targets, researcher, wsHub)
 	}
+
+	// The executor reads books from the buffered WS stream first.
+	executor.wsHub = wsHub
 
 	// Optional live dashboard. Renders at the bottom of the terminal without
 	// touching the log stream; silently disabled on non-TTY or --tui=false.
@@ -389,9 +404,10 @@ func runDualAgentMode(o dualAgentOpts) {
 	go feedHub.Run(ctx)
 	go executor.Run(ctx)
 
-	// Live bank ledger: refresh account balance + portfolio every 1s so the
-	// TUI ledger ticks like the rest of the heartbeat.
-	go ledgerPoller(ctx, space, client, time.Second)
+	// Live bank ledger: refresh account balance + portfolio every 15s (the 1s
+	// TUI heartbeat renders the cached snapshot). Frequent polling trips the API
+	// rate limit; the balance only moves on fills/settlements.
+	go ledgerPoller(ctx, space, client, 15*time.Second)
 
 	if o.vectorInfer {
 		var store VectorStore

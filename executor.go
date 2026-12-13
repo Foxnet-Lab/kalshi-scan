@@ -22,6 +22,7 @@ type ExecutionAgent struct {
 	maxResting   time.Duration
 	pollInterval time.Duration
 	stopCh       chan struct{}
+	wsHub        *WSBookHub // buffered live-book source when streaming
 
 	// Risk controls (production safety layer).
 	maxDailyLoss      float64 // stop trading for the day once potential exposure exceeds this
@@ -234,13 +235,19 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 	}
 	ea.space.UpdateBook(*book)
 
-	// Evaluate BUY YES edge
+	// Evaluate BUY YES edge (net of exchange fee)
 	if sig.TargetSide == "yes" && book.YesAsk != nil {
 		marketAsk := *book.YesAsk
 		edge := sig.TrueProbYES - marketAsk
 		if edge >= ea.minEdge && marketAsk <= sig.MaxBuyPrice {
-			ea.placeOrder(ticker, "bid", "yes", marketAsk, ea.maxOrderSize, sig, edge)
-			return
+			// Taker fee on the contract we buy: round up(0.07 * P * (1-P)).
+			fee := feePerContract(marketAsk)
+			net := edge - fee
+			if net >= ea.minEdge {
+				ea.placeOrder(ticker, "bid", "yes", marketAsk, ea.maxOrderSize, sig, net)
+				return
+			}
+			fmt.Printf("[EXECUTOR][FEES] %s YES edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
 		}
 	}
 
@@ -252,10 +259,26 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 			// Buying NO: sell YES at the NO-implied price (1 - no_ask)... but here the
 			// ask for NO is 1 - yes_bid. placeOrder's "ask" side takes the YES price.
 			yesPriceForNoBuy := 1.0 - marketNoAsk
-			ea.placeOrder(ticker, "ask", "no", yesPriceForNoBuy, ea.maxOrderSize, sig, edge)
-			return
+			fee := feePerContract(marketNoAsk)
+			net := edge - fee
+			if net >= ea.minEdge {
+				ea.placeOrder(ticker, "ask", "no", yesPriceForNoBuy, ea.maxOrderSize, sig, net)
+				return
+			}
+			fmt.Printf("[EXECUTOR][FEES] %s NO edge=%.4f fee=%.4f net=%.4f -> skip\n", ticker, edge, fee, net)
 		}
 	}
+}
+
+// feePerContract is the Kalshi taker fee for one contract at price P:
+// round up(0.07 * P * (1-P)) on the M=1 series (all probed live series are 1).
+func feePerContract(p float64) float64 {
+	if p <= 0 || p >= 1 {
+		return 0
+	}
+	raw := 0.07 * p * (1 - p)
+	// round up to whole cent (Kalshi's published table precision).
+	return math.Ceil(raw*100) / 100
 }
 
 // priceToFP converts a float price to the fixed-point dollar string Kalshi V2 expects.
@@ -503,7 +526,15 @@ func (ea *ExecutionAgent) cancelAndPull(order *ManagedOrder, reason string) {
 // Production rule: there is no synthetic book. No cached book and no client
 // means no trade — never a fabricated quote.
 func (ea *ExecutionAgent) fetchBook(ticker string) (*BookSnapshot, error) {
-	// Cached book from AgentSpace always wins (agents share this view).
+	// Buffered WS book always wins: it is the freshest live view with zero
+	// REST latency, and survives reconnects inside the hub.
+	if ea.wsHub != nil {
+		if b, ok := ea.wsHub.GetBook(ticker); ok && b.YesAsk != nil && *b.YesAsk > 0 {
+			return b, nil
+		}
+	}
+
+	// Cached book from AgentSpace (shared agents view).
 	if b, ok := ea.space.GetBook(ticker); ok {
 		return &b, nil
 	}
