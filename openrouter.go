@@ -114,7 +114,7 @@ func (o *openRouterClient) chat(ctx context.Context, model, system, user string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+o.apiKey)
-	req.Header.Set("HTTP-Referer", "https://github.com/xnet-admin-1/kalshi-scan")
+	req.Header.Set("HTTP-Referer", "https://github.com/Foxnet-Lab/kalshi-scan")
 	req.Header.Set("X-Title", "kalshi-scan")
 
 	resp, err := o.hc.Do(req)
@@ -297,7 +297,7 @@ func (o *openRouterClient) decide(ctx context.Context, state string, questions m
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+o.apiKey)
-		req.Header.Set("HTTP-Referer", "https://github.com/xnet-admin-1/kalshi-scan")
+		req.Header.Set("HTTP-Referer", "https://github.com/Foxnet-Lab/kalshi-scan")
 		req.Header.Set("X-Title", "kalshi-scan")
 
 		resp, err := o.hc.Do(req)
