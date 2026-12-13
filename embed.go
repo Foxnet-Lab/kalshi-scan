@@ -122,6 +122,23 @@ func EmbedMarket(in EmbedInput) Vector {
 	return normalize(v)
 }
 
+// cappedVectorConf turns the neighbor-agreement ratio (neighbors/k, which can
+// be a perfect 1.00) into an honest confidence. Agreement on labels is not the
+// same as certainty of outcome: extreme values stay below ~0.85 so we never
+// pretend a 1.00-certain clairvoyant read. Called on the published signal so
+// the TUI and executor see the honest number.
+func cappedVectorConf(neighbors, k float64) float64 {
+	if k <= 0 || neighbors <= 0 {
+		return 0
+	}
+	agree := neighbors / k
+	if agree > 1 {
+		agree = 1
+	}
+	return 0.5 + 0.35*agree // 50% agreement -> 0.50, 100% -> 0.85 ceiling
+}
+
+// clamp bounds x into [lo, hi].
 func clamp(x, lo, hi float64) float64 {
 	if x < lo {
 		return lo

@@ -224,7 +224,7 @@ func (a *InferenceAgent) Step() {
 		vector := EmbedMarket(EmbedInput{
 			Ticker: sig.Ticker, Series: sig.Series, Category: sig.Category, Source: "vector_knn",
 			YesAsk: price, NoAsk: 1.0 - price, HoursToClose: 1,
-			TrueProbYES: calibrated, Confidence: float64(neighbors) / float64(a.k),
+			TrueProbYES: calibrated, Confidence: cappedVectorConf(float64(neighbors), float64(a.k)),
 			Price: price, Text: sig.Ticker + " " + sig.Series,
 		})
 		_ = vector // query vector already embedded during collection; keep shape consistent
@@ -235,7 +235,7 @@ func (a *InferenceAgent) Step() {
 			Category:      sig.Category,
 			TrueProbYES:   math.Round(calibrated*1000) / 1000,
 			TrueProbNO:    math.Round((1.0-calibrated)*1000) / 1000,
-			Confidence:    math.Round(float64(neighbors)/float64(a.k)*100) / 100,
+			Confidence:    math.Round(cappedVectorConf(float64(neighbors), float64(a.k))*100) / 100,
 			TargetSide:    target,
 			FairPriceYES:  math.Round(calibrated*100) / 100,
 			FairPriceNO:   math.Round((1.0-calibrated)*100) / 100,

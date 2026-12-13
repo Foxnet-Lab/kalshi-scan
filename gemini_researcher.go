@@ -276,7 +276,21 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 			side = "yes"
 		}
 	case agrees && conf >= r.minVerifier:
-		action = ActionActive
+		// Extreme-probability reads need extra confidence: a p=0.98 claim with
+		// conf 0.45 is a false positive; a p=0.98 claim needs ~0.85 confidence
+		// to be believed. Scale the bar with how far from 0.5 we are.
+		need := r.minVerifier
+		dev := math.Abs(prob - 0.5)
+		if dev > 0.40 {
+			need = 0.80
+		} else if dev > 0.25 {
+			need = 0.65
+		}
+		if conf >= need {
+			action = ActionActive
+		} else {
+			action = ActionNeutral
+		}
 	default:
 		action = ActionNeutral
 	}

@@ -194,10 +194,19 @@ func (t *TUI) render() {
 	sig := snap["signals"].(map[string]EnrichedSignal)
 	keys := make([]string, 0, len(sig))
 	for k := range sig {
+		// Rule certitudes (arithmetic solver) are deterministic, not research
+		// signals — excluding them so Top Signals reflects actual model reads.
+		if sig[k].Source == "arithmetic-rule-solver" {
+			continue
+		}
 		keys = append(keys, k)
 	}
+	// Show the strongest *conviction* reads, not just the loudest p. A market at
+	// p=0.99 with model confidence 0.5 has no edge; one at p=0.75 with conf 0.9
+	// has real momentum. Score = deviation * confidence.
+	weight := func(s EnrichedSignal) float64 { return mathAbs(s.TrueProbYES-0.5) * s.Confidence }
 	sort.Slice(keys, func(i, j int) bool {
-		return mathAbs(sig[keys[i]].TrueProbYES-0.5) > mathAbs(sig[keys[j]].TrueProbYES-0.5)
+		return weight(sig[keys[i]]) > weight(sig[keys[j]])
 	})
 	var topSigs []struct {
 		Ticker string

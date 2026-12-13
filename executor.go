@@ -206,9 +206,17 @@ func (ea *ExecutionAgent) evaluateSingleMarket(ticker string) {
 	// is actually labeled (settled outcomes or verified proxies). Unlabeled
 	// analogue stubs must never move real money. The inference agent already
 	// refuses to publish unless min labeled neighbors exist, but we re-check
-	// the confidence floor here as defense in depth.
+	// the confidence floor here as defense in depth. Same extreme-probability
+	// rule as gemini: a p=0.99 claim needs high confidence, not the 0.60 bar.
 	if sig.Source == "vector_knn" {
-		if sig.Confidence < 0.60 || sig.MinEdge < 0.25 {
+		needConf := 0.60
+		dev := math.Abs(sig.TrueProbYES - 0.5)
+		if dev > 0.40 {
+			needConf = 0.80
+		} else if dev > 0.25 {
+			needConf = 0.70
+		}
+		if sig.Confidence < needConf || sig.MinEdge < 0.25 {
 			// under-labeled evidence base: publish-only, do not trade
 			return
 		}
