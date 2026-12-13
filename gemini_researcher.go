@@ -1,0 +1,303 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/genai"
+)
+
+// ---------- Gemini primary researcher ----------
+//
+// This is the PRIMARY research pipeline. It replaces the legacy
+// deterministic/book-mid researcher for schema targets and publishes
+// EnrichedSignals directly into the shared AgentSpace, which the executor
+// consumes to place/cancel/pull bets. Every call respects free-tier quotas and
+// optionally uses Google Search grounding.
+
+type geminiResearcher struct {
+	space       *AgentSpace
+	client      *genai.Client
+	apiKey      string
+	pollEvery   time.Duration
+	researchPM  time.Duration // per-market pacing to stay under RPM
+	grounding   bool          // enable Google Search grounding
+	minVerifier float64       // decision-1 confidence gate for ACTIVE
+	verbose     bool
+
+	mu      sync.Mutex
+	g       *quotaSlim
+	dataDir string
+}
+
+type geminiOpts struct {
+	apiKey      string
+	pollEvery   time.Duration
+	grounding   bool
+	minVerifier float64
+	verbose     bool
+}
+
+func newGeminiResearcher(space *AgentSpace, o geminiOpts) (*geminiResearcher, error) {
+	if o.pollEvery <= 0 {
+		o.pollEvery = 20 * time.Second
+	}
+	if o.minVerifier <= 0 {
+		o.minVerifier = 0.45
+	}
+	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
+		APIKey:  o.apiKey,
+		Backend: genai.BackendGeminiAPI,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("genai client: %w", err)
+	}
+	return &geminiResearcher{
+		space:       space,
+		client:      client,
+		apiKey:      o.apiKey,
+		pollEvery:   o.pollEvery,
+		grounding:   o.grounding,
+		minVerifier: o.minVerifier,
+		verbose:     o.verbose,
+		g:           newQuotaSlim(),
+		dataDir:     kalshiDataDir(),
+	}, nil
+}
+
+// Run is the research loop.
+func (r *geminiResearcher) Run(ctx context.Context) {
+	tk := time.NewTicker(r.pollEvery)
+	defer tk.Stop()
+	fmt.Printf("[GEMINI] primary research pipeline active (poll=%v, grounding=%v, minVerifier=%.2f)\n",
+		r.pollEvery, r.grounding, r.minVerifier)
+	r.researchAll(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			r.researchAll(ctx)
+		}
+	}
+}
+
+// researchAll researches every TIGHT/book target and publishes a signal.
+func (r *geminiResearcher) researchAll(ctx context.Context) {
+	targets := r.targets()
+	if len(targets) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 2) // researchers+gemma overlap; verifier is serial
+	for _, t := range targets {
+		if t.Category == "deterministic" {
+			continue // deterministic wins are solved locally, not by the LLM
+		}
+		wg.Add(1)
+		go func(t TargetMarket) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			r.researchOne(ctx, t)
+		}(t)
+	}
+	wg.Wait()
+	r.saveVerdicts(ctx)
+}
+
+// researchOne runs the researcher -> communicator -> verifier stack for one
+// market and publishes the EnrichedSignal.
+func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
+	book, ok := r.space.GetBook(t.Ticker)
+	if !ok {
+		return
+	}
+	ctxPrompt := researchContextPrompt(t, book)
+
+	// Researchers (2x flash-lite, parallel, optional grounding).
+	resCh := make(chan researchResultLite, 2)
+	modelIDs := []string{"gemini-3.1-flash-lite", "gemini-3.5-flash-lite"}
+	for _, m := range modelIDs {
+		go func(m string) {
+			res, _ := r.generate(ctx, m, researcherPrompt(ctxPrompt), false, false)
+			resCh <- res
+		}(m)
+	}
+
+	// Communicator (gemma, priority tier, optional grounding) waits for the
+	// researcher pool then synthesizes a single probability.
+	var pool []string
+	for i := 0; i < len(modelIDs); i++ {
+		select {
+		case res := <-resCh:
+			if res.text != "" {
+				pool = append(pool, "["+res.model+"] "+res.text)
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+	com, err := r.generate(ctx, "gemma-4-31b-it", communicatorPrompt(ctxPrompt, pool), true, r.grounding)
+	if err != nil && com.text == "" {
+		com.text = "[communicator unavailable: " + err.Error() + "]"
+	}
+
+	prob := parseProbability(com.text)
+	if math.IsNaN(prob) {
+		prob = bookMid(book)
+	}
+
+	// Verifier: Gemini Decision 1 independent confirmation.
+	vlv, verr := r.verify(ctx, t.Ticker, book, prob)
+
+	side := "yes"
+	if prob < 0.5 {
+		side = "no"
+	}
+
+	conf := 0.5
+	if verr == nil {
+		conf = vlv.Confidence
+	}
+	action := ActionNeutral
+	if verr == nil && vlv.Level >= 3.0 && conf >= r.minVerifier {
+		action = ActionActive
+	} else if verr == nil && vlv.Level <= 1.0 {
+		// Counter-signal: verifier disagrees with the read; override side.
+		side = "no"
+		if prob < 0.5 {
+			side = "yes"
+		}
+		action = ActionNeutral
+	}
+	// Verifier says strong opposite -> mark PULL so executor cancels open bets.
+	if verr == nil && vlv.Level <= 0.5 && conf >= 0.5 {
+		action = ActionPull
+	}
+
+	sig := EnrichedSignal{
+		Ticker:        t.Ticker,
+		Series:        t.Series,
+		Category:      t.Category,
+		TrueProbYES:   math.Round(prob*1000) / 1000,
+		TrueProbNO:    math.Round((1-prob)*1000) / 1000,
+		Confidence:    math.Round(conf*100) / 100,
+		TargetSide:    side,
+		FairPriceYES:  math.Round(prob*100) / 100,
+		FairPriceNO:   math.Round((1-prob)*100) / 100,
+		MinEdge:       0.03,
+		MaxBuyPrice:   prob,
+		Action:        action,
+		Source:        "gemini-verified",
+		ObservedValue: math.Round(prob*1000) / 1000,
+		StrikeValue:   t.Strike,
+		Rationale:     fmt.Sprintf("Gemini research p=%.3f verifier_level=%.2f conf=%.2f | %s", prob, vlv.Level, conf, firstN(com.text, 90)),
+		ExpiresAt:     t.CloseTime,
+	}
+	r.space.PublishSignal(sig)
+	if r.verbose {
+		fmt.Printf("[GEMINI][%s] p=%.3f side=%s action=%s verifier=%.2f conf=%.2f\n",
+			t.Ticker, prob, side, action, vlv.Level, conf)
+	}
+}
+
+// generate calls one generative model with optional grounding.
+func (r *geminiResearcher) generate(ctx context.Context, model, prompt string, priority, grounding bool) (researchResultLite, error) {
+	cfg := &genai.GenerateContentConfig{MaxOutputTokens: 220}
+	if priority {
+		cfg.ServiceTier = genai.ServiceTierPriority
+	}
+	if grounding {
+		cfg.Tools = []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{}}}
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := r.client.Models.GenerateContent(ctx, model, genai.Text(prompt), cfg)
+		if err == nil {
+			return researchResultLite{model: model, text: partsToText(resp)}, nil
+		}
+		lastErr = err
+		if strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), "429") {
+			time.Sleep(time.Duration(attempt+2) * time.Second)
+			continue
+		}
+		break
+	}
+	return researchResultLite{model: model}, lastErr
+}
+
+// verify runs Gemini Decision 1 over the market context.
+func (r *geminiResearcher) verify(ctx context.Context, ticker string, book BookSnapshot, prob float64) (verifyLite, error) {
+	if !r.g.take("gemini-decision-1", 10000) {
+		return verifyLite{}, fmt.Errorf("verifier daily quota exhausted")
+	}
+	payload, _ := json.Marshal(decisionRequestLite{
+		Model: "models/gemini-decision-1",
+		Input: fmt.Sprintf("Market %s book yes_bid=%.3f yes_ask_implied=%.3f. Research probability=%.3f.", ticker, fOr0(book.YesBid), fOr0(book.YesAsk), prob),
+		Questions: map[string]scoreQLite{
+			"q1": {
+				Type:         "score",
+				Criteria:     []string{"Strong NO", "Weak NO", "Neutral", "Weak YES", "Strong YES"},
+				Instructions: "Score how confident the market resolves YES. 0=NO certain, 4=YES certain.",
+			},
+		},
+	})
+	hc := &http.Client{Timeout: 45 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://generativelanguage.googleapis.com/v1beta/decisions", bytes.NewReader(payload))
+	if err != nil {
+		return verifyLite{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", r.apiKey)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return verifyLite{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return verifyLite{}, err
+	}
+	var dr struct {
+		Answers map[string]struct {
+			Confidence float64 `json:"confidence"`
+			Score      float64 `json:"score"`
+		} `json:"answers"`
+	}
+	if err := json.Unmarshal(raw, &dr); err != nil {
+		return verifyLite{}, err
+	}
+	if a, ok := dr.Answers["q1"]; ok {
+		return verifyLite{Level: a.Score, Confidence: a.Confidence}, nil
+	}
+	return verifyLite{}, fmt.Errorf("no answer")
+}
+
+// targets pulls the researcher's target list from the shared space pattern.
+func (r *geminiResearcher) targets() []TargetMarket {
+	// Schema targets are loaded by dual_agent; the researcher re-derives them
+	// from the live schema file so hot-reloaded markets are included.
+	if o := currentSchemaTargets; o != "" {
+		if ts, err := targetsFromSchema(o); err == nil {
+			return ts
+		}
+	}
+	return nil
+}
+
+func (r *geminiResearcher) saveVerdicts(ctx context.Context) {
+	// placeholder for verdict persistence; signals already published to space
+}

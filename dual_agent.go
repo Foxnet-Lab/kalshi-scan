@@ -24,6 +24,10 @@ type dualAgentOpts struct {
 	maxDailyLoss    float64
 	maxResting      int
 	killAfterLosses int
+	geminiKey       string
+	geminiPoll      time.Duration
+	geminiGrounding bool
+	geminiVerbose   bool
 	wsBooks         bool
 	tui             bool
 	vectorInfer     bool
@@ -227,6 +231,7 @@ func runDualAgentMode(o dualAgentOpts) {
 	if len(targets) == 0 {
 		fmt.Fprintln(os.Stderr, "schema target file currently empty (progressive sync in flight); waiting for first streaming flush")
 	}
+	currentSchemaTargets = o.schemaTargets
 	// Production rule: every schema/file target must be verified against the
 	// exchange before the executor will trade it; prototype tickers never ship
 	// in the binary.
@@ -258,6 +263,23 @@ func runDualAgentMode(o dualAgentOpts) {
 			feedCount++
 		} else {
 			researcher.AddTarget(t)
+		}
+	}
+	// Primary pipeline: when a Gemini API key is provided the Gemini researcher
+	// replaces the legacy researcher for book/tight markets and publishes
+	// verified signals into the same AgentSpace the executor reads.
+	var geminiRes *geminiResearcher
+	if o.geminiKey != "" {
+		geminiRes, err = newGeminiResearcher(space, geminiOpts{
+			apiKey:      o.geminiKey,
+			pollEvery:   o.geminiPoll,
+			grounding:   o.geminiGrounding,
+			minVerifier: 0.45,
+			verbose:     o.geminiVerbose,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "gemini researcher init failed, falling back to legacy:", err)
+			geminiRes = nil
 		}
 	}
 	// fmt.Printf(...)
@@ -313,7 +335,11 @@ func runDualAgentMode(o dualAgentOpts) {
 	}
 
 	// All agents run concurrently, communicating only through the shared AgentSpace.
-	go researcher.Run(ctx)
+	if geminiRes != nil {
+		go geminiRes.Run(ctx)
+	} else {
+		go researcher.Run(ctx)
+	}
 	go feedHub.Run(ctx)
 	go executor.Run(ctx)
 
