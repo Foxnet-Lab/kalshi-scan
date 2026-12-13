@@ -307,47 +307,91 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
 	}
 
-	// Height budget: nCols columns side by side, each limited by the pane. The
-	// header + page row take ~3 rows; leave one for breathing.
-	maxHeaderRows := 4
-	maxColHeight := maxInt(4, paneHeight-maxHeaderRows-1)
-
-	// Width budget: equal columns across the inner box width.
+	// Inner width excludes the dashboard box's border (2) + padding (4).
+	inner := boxWidth - 6
+	if inner < 30 {
+		inner = 30
+	}
+	// Drop trailing columns (OTHER last) until each column is minimally legible.
+	for len(active) > 1 && inner/len(active) < 16 {
+		active = active[:len(active)-1]
+	}
 	nCols := len(active)
-	sep := 1
-	colW := (boxWidth - sep*(nCols-1) - 4) / nCols
-	if colW < 18 {
-		colW = 18
+	sep := 1 // one '│' between columns
+	colW := (inner - sep*(nCols-1)) / nCols
+	if colW < 12 {
+		colW = 12
 	}
 
-	cols := make([]string, 0, nCols)
+	maxColHeight := paneHeight - 5
+	if maxColHeight < 4 {
+		maxColHeight = 4
+	}
+
+	// Build each column as fixed-width text rows (plain ASCII; padding must be
+	// width-accurate so columns align under ANSI colors, so compute cells
+	// before styling the header line).
+	type colBlock struct {
+		lines []string // already padded to colW
+	}
+	blocks := make([]colBlock, 0, nCols)
+	maxRows := 0
 	for _, c := range active {
 		cl := byCol[c]
 		n := len(cl)
 		if n > maxColHeight {
 			n = maxColHeight
 		}
-		var b strings.Builder
+		var rows []string
+		// Column header as its own first row (never overwrites newest data).
+		rows = append(rows, cycCell("── "+c+" "+strings.Repeat("─", maxInt(0, colW-4-len(c))), colW))
 		for i := 0; i < n; i++ {
 			l := cl[i]
-			line := fmt.Sprintf("%s %s", l.At.Format("15:04:05"), l.Text)
-			b.WriteString(truncStr(line, colW-2))
-			b.WriteString("\n")
+			line := l.At.Format("15:04:05") + " " + l.Text
+			rows = append(rows, padCell(truncStr(line, colW), colW))
 		}
-		colText := strings.TrimRight(b.String(), "\n")
-		col := lipgloss.NewStyle().
-			Width(colW).
-			Padding(0, 1).
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(tokyoCyan).
-			Foreground(tokyoFg).
-			Render("── " + c + " ──\n" + colText)
-		cols = append(cols, col)
+		if len(rows) > maxRows {
+			maxRows = len(rows)
+		}
+		blocks = append(blocks, colBlock{lines: rows})
 	}
 
-	body := lipgloss.JoinHorizontal(lipgloss.Top, cols...)
+	// Assemble row-by-row with '│' separators, then pad shorter columns.
+	var sb strings.Builder
+	for r := 0; r < maxRows; r++ {
+		for b := 0; b < len(blocks); b++ {
+			var cell string
+			if r < len(blocks[b].lines) {
+				cell = blocks[b].lines[r]
+			} else {
+				cell = strings.Repeat(" ", colW)
+			}
+			sb.WriteString(cell)
+			if b < len(blocks)-1 {
+				sb.WriteString("│")
+			}
+		}
+		sb.WriteString("\n")
+	}
+	body := strings.TrimRight(sb.String(), "\n")
+
 	full := title + "\n" + pageRow + "\n\n" + body
 	return renderAgentPageBox(boxWidth, full)
+}
+
+// cycCell pads a column header to the cell width in plain runes, then wraps
+// in cyan ANSI so the escape codes do not break column alignment.
+func cycCell(text string, w int) string {
+	return lipgloss.NewStyle().Foreground(tokyoCyan).Bold(true).Render(padCell(text, w))
+}
+
+// padCell pads a plain string to exactly w characters with spaces.
+func padCell(s string, w int) string {
+	r := []rune(s)
+	if len(r) >= w {
+		return string(r[:w])
+	}
+	return s + strings.Repeat(" ", w-len(r))
 }
 
 // renderAgentPageBox wraps page content in the dashboard box.
