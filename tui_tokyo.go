@@ -251,8 +251,8 @@ func durClock(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
 }
 
-// agentColumnFor maps a captured tag onto its fixed display column. The
-// column ORDER is canonical (see renderAgentOutputPage) so the layout never
+// agentColumnFor maps a captured tag onto its fixed display row. The row
+// ORDER is canonical (see renderAgentOutputPage) so the layout never
 // re-arranges when one agent goes quiet — every agent keeps its slot.
 func agentColumnFor(tag string) string {
 	switch tag {
@@ -273,38 +273,33 @@ func agentColumnFor(tag string) string {
 	}
 }
 
-// fixedAgentColumnOrder is the stable left-to-right column order for the
-// live-output page. Columns with no captured lines are omitted, but the
-// remaining columns always render in exactly this relative order.
-var fixedAgentColumnOrder = []string{"EXECUTOR", "GEMINI", "UNDERWRITER", "SETTLE-ALARM", "WS-BOOKS", "SCHEMA", "OTHER"}
+// fixedAgentRowOrder is the stable top-to-bottom order of the 5 agent rows on
+// page 2. Every row always renders (empty rows show a placeholder) so the
+// layout never collapses or reorders as agents go quiet.
+var fixedAgentRowOrder = []string{"EXECUTOR", "GEMINI", "UNDERWRITER", "SETTLE-ALARM", "MISC"}
 
-// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): one fixed column per
-// agent, streaming that agent's newest captured lines, all columns shown in
-// parallel side-by-side so research, execution, and underwriting are visible
-// simultaneously. Newest line per agent at the top of its column; each column
-// independently truncates to its own latest N that fit the pane height.
+// agentRowLabel colorizes a row label in cyan.
+func agentRowLabel(label string) string {
+	return lipgloss.NewStyle().Bold(true).Foreground(tokyoCyan).Render(label)
+}
+
+// renderAgentOutputPage is TUI page 2 (Ctrl+Shift+2): five fixed rows, one per
+// agent, each streaming that agent's newest captured lines horizontally
+// (label column on the left, latest lines after it). All five agents are
+// visible in parallel; rows keep a stable order regardless of activity. Each
+// row wraps newest-first and truncates to fit the box width.
 func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	title := tokyoHeader.Render("KALSHI ENGINE · LIVE AGENT OUTPUT")
 	pageRow := lipgloss.NewStyle().Foreground(tokyoPurple).Render("PAGE 2  ·  Ctrl+Shift+1 Dashboard · Ctrl+Shift+2 Agent Output")
 
-	// Bucket each captured line into its canonical column, newest first.
-	byCol := map[string][]agentLine{}
+	// Bucket each captured line into its canonical row, newest first.
+	byRow := map[string][]agentLine{}
 	for i := len(lines) - 1; i >= 0; i-- {
-		col := agentColumnFor(lines[i].Tag)
-		byCol[col] = append(byCol[col], lines[i])
-	}
-
-	// Stable order: filter the fixed list to columns that have output, keeping
-	// the canonical relative order.
-	active := make([]string, 0, len(fixedAgentColumnOrder))
-	for _, c := range fixedAgentColumnOrder {
-		if len(byCol[c]) > 0 {
-			active = append(active, c)
+		row := agentColumnFor(lines[i].Tag)
+		if row == "SCHEMA" || row == "WS-BOOKS" {
+			row = "MISC"
 		}
-	}
-	if len(active) == 0 {
-		rows := []string{title, pageRow, "", tokyoVal.Render("  No agent output captured yet. Agents log to stderr; the tee mirrors it here.")}
-		return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
+		byRow[row] = append(byRow[row], lines[i])
 	}
 
 	// Inner width excludes the dashboard box's border (2) + padding (4).
@@ -312,71 +307,48 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 	if inner < 30 {
 		inner = 30
 	}
-	// Drop trailing columns (OTHER last) until each column is minimally legible.
-	for len(active) > 1 && inner/len(active) < 16 {
-		active = active[:len(active)-1]
+
+	// Label column: fixed width so all rows align, ~14 chars.
+	labelW := 12
+	if inner < 60 {
+		labelW = 10
 	}
-	nCols := len(active)
-	sep := 1 // one '│' between columns
-	colW := (inner - sep*(nCols-1)) / nCols
-	if colW < 12 {
-		colW = 12
+	textW := inner - labelW - 1 // gap between label column and text
+
+	// Height budget: title + page row + 5 bands must fit the pane.
+	rows := []string{title, pageRow, ""}
+	bandLines := (paneHeight - 4) / len(fixedAgentRowOrder)
+	if bandLines < 1 {
+		bandLines = 1
+	}
+	if bandLines > 4 {
+		bandLines = 4 // at most 4 stream lines per agent keeps the page tight
 	}
 
-	maxColHeight := paneHeight - 5
-	if maxColHeight < 4 {
-		maxColHeight = 4
-	}
-
-	// Build each column as fixed-width text rows (plain ASCII; padding must be
-	// width-accurate so columns align under ANSI colors, so compute cells
-	// before styling the header line).
-	type colBlock struct {
-		lines []string // already padded to colW
-	}
-	blocks := make([]colBlock, 0, nCols)
-	maxRows := 0
-	for _, c := range active {
-		cl := byCol[c]
-		n := len(cl)
-		if n > maxColHeight {
-			n = maxColHeight
+	for _, row := range fixedAgentRowOrder {
+		cl := byRow[row]
+		label := agentRowLabel(padCell("["+row+"]", labelW))
+		if len(cl) == 0 {
+			rows = append(rows, label+padCell("", textW)+"  (no output yet)")
+			continue
 		}
-		var rows []string
-		// Column header as its own first row (never overwrites newest data).
-		rows = append(rows, cycCell("── "+c+" "+strings.Repeat("─", maxInt(0, colW-4-len(c))), colW))
+		// Collect the newest bandLines lines of this agent, newest first, each
+		// prefixed with its timestamp and clipped to the text width.
+		n := len(cl)
+		if n > bandLines {
+			n = bandLines
+		}
+		text := make([]string, 0, n)
 		for i := 0; i < n; i++ {
 			l := cl[i]
-			line := l.At.Format("15:04:05") + " " + l.Text
-			rows = append(rows, padCell(truncStr(line, colW), colW))
+			text = append(text, l.At.Format("15:04:05")+" "+l.Text)
 		}
-		if len(rows) > maxRows {
-			maxRows = len(rows)
-		}
-		blocks = append(blocks, colBlock{lines: rows})
+		joined := strings.Join(text, " · ")
+		buf := truncStr(joined, textW)
+		rows = append(rows, label+" "+buf)
 	}
 
-	// Assemble row-by-row with '│' separators, then pad shorter columns.
-	var sb strings.Builder
-	for r := 0; r < maxRows; r++ {
-		for b := 0; b < len(blocks); b++ {
-			var cell string
-			if r < len(blocks[b].lines) {
-				cell = blocks[b].lines[r]
-			} else {
-				cell = strings.Repeat(" ", colW)
-			}
-			sb.WriteString(cell)
-			if b < len(blocks)-1 {
-				sb.WriteString("│")
-			}
-		}
-		sb.WriteString("\n")
-	}
-	body := strings.TrimRight(sb.String(), "\n")
-
-	full := title + "\n" + pageRow + "\n\n" + body
-	return renderAgentPageBox(boxWidth, full)
+	return renderAgentPageBox(boxWidth, strings.Join(rows, "\n"))
 }
 
 // cycCell pads a column header to the cell width in plain runes, then wraps

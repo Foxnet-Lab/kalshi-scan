@@ -74,24 +74,26 @@ func TestAgentOutputPageRenders(t *testing.T) {
 	// in its fixed slot, not wherever it appeared.
 	log.push("[EXECUTOR] edge found KXT-2 -> placing")
 	out := renderAgentOutputPage(120, 40, log.snapshot(400))
-	for _, want := range []string{"LIVE AGENT OUTPUT", "EXECUTOR", "GEMINI", "UNDERWRITER", "SETTLE-ALARM", "PAGE 2"} {
+	for _, want := range []string{"LIVE AGENT OUTPUT", "[EXECUTOR]", "[GEMINI]", "[UNDERWRITER]", "[SETTLE-ALARM]", "PAGE 2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("agent page missing %q", want)
 		}
 	}
-	// Fixed order: EXECUTOR column must appear before GEMINI column.
-	// Both bucket GEMINI-RAW into GEMINI.
-	ei := strings.Index(out, "── EXECUTOR")
-	gi := strings.Index(out, "── GEMINI")
-	ui := strings.Index(out, "── UNDERWRITER")
-	if !(ei >= 0 && gi > ei && ui > gi) {
-		t.Errorf("columns not in fixed order: EXECUTOR=%d GEMINI=%d UNDERWRITER=%d", ei, gi, ui)
+	// Fixed 5-row order (top to bottom).
+	ei := strings.Index(stripAnsi(out), "[EXECUTOR]")
+	gi := strings.Index(stripAnsi(out), "[GEMINI]")
+	ui := strings.Index(stripAnsi(out), "[UNDERWRITER]")
+	si := strings.Index(stripAnsi(out), "[SETTLE-ALARM]")
+	if !(ei >= 0 && gi > ei && ui > gi && si > ui) {
+		t.Errorf("rows not in fixed order: EXECUTOR=%d GEMINI=%d UNDERWRITER=%d SETTLE=%d", ei, gi, ui, si)
 	}
-	// GEMINI-RAW lines merged into the GEMINI column body (the raw verdict's
-	// tag fragment present somewhere after the GEMINI header; full text is
-	// truncated to the column width).
-	if !strings.Contains(out, "[GEMINI-RAW]") {
-		t.Errorf("GEMINI-RAW verdict should appear inside the GEMINI column")
+	// GEMINI-RAW merged into the GEMINI row body.
+	if !strings.Contains(stripAnsi(out), "[GEMINI-RAW]") {
+		t.Errorf("GEMINI-RAW verdict should appear inside the GEMINI row")
+	}
+	// MISC row placeholder exists (5 rows always render, even quiet agents).
+	if !strings.Contains(stripAnsi(out), "[MISC]") {
+		t.Errorf("MISC row should always render")
 	}
 }
 
@@ -114,5 +116,26 @@ func TestAgentColumnFor(t *testing.T) {
 		if got := agentColumnFor(tag); got != want {
 			t.Errorf("agentColumnFor(%q) = %q, want %q", tag, got, want)
 		}
+	}
+}
+
+// TestAgentMiscRowMerge: WS-BOOKS and SCHEMA-RELOAD lines land in the MISC row
+// on the 5-row layout, so the MISC band streams both.
+func TestAgentMiscRowMerge(t *testing.T) {
+	log := &agentRing{max: 20}
+	log.push("[WS-BOOKS] stream set -> 5000 markets")
+	log.push("[SCHEMA-RELOAD] +12 new targets")
+	log.push("[WS-BOOKS] stream +5 -> 5005 markets")
+	out := renderAgentOutputPage(120, 40, log.snapshot(400))
+	clean := stripAnsi(out)
+	if !strings.Contains(clean, "[MISC]") {
+		t.Fatalf("MISC row missing:\n%s", clean)
+	}
+	// The newest WS-BOOKS line must appear before the SCHEMA line inside the
+	// MISC band (both streamed newest-first).
+	wi := strings.Index(clean, "stream +5")
+	si := strings.Index(clean, "+12 new")
+	if !(wi >= 0 && si > wi) {
+		t.Errorf("MISC row should stream newest-first: WS(+5)@%d before SCHEMA@%d", wi, si)
 	}
 }
