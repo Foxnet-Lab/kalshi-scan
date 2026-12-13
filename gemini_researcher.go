@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -150,12 +151,12 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 			return
 		}
 	}
-	com, err := r.generate(ctx, "gemma-4-31b-it", communicatorPrompt(ctxPrompt, pool), true, r.grounding)
-	if err != nil && com.text == "" {
-		com.text = "[communicator unavailable: " + err.Error() + "]"
+	est, err := r.generateStructuredGrounding(ctx, communicatorPrompt(ctxPrompt, pool), true, r.grounding)
+	if err != nil {
+		est = researchEstimate{Probability: math.NaN(), Side: "", Confidence: 0.5, Note: "communicator unavailable: " + err.Error()}
 	}
 
-	prob := parseProbability(com.text)
+	prob := est.Probability
 	if math.IsNaN(prob) {
 		prob = bookMid(book)
 	}
@@ -204,7 +205,7 @@ func (r *geminiResearcher) researchOne(ctx context.Context, t TargetMarket) {
 		Source:        "gemini-verified",
 		ObservedValue: math.Round(prob*1000) / 1000,
 		StrikeValue:   t.Strike,
-		Rationale:     fmt.Sprintf("Gemini research p=%.3f verifier_level=%.2f conf=%.2f | %s", prob, vlv.Level, conf, firstN(com.text, 90)),
+		Rationale:     fmt.Sprintf("Gemini research p=%.3f verifier_level=%.2f conf=%.2f | %s", prob, vlv.Level, conf, firstN(est.Note, 90)),
 		ExpiresAt:     t.CloseTime,
 	}
 	r.space.PublishSignal(sig)
@@ -300,4 +301,76 @@ func (r *geminiResearcher) targets() []TargetMarket {
 
 func (r *geminiResearcher) saveVerdicts(ctx context.Context) {
 	// placeholder for verdict persistence; signals already published to space
+}
+
+// researchEstimate is the structured probability extraction output asked of
+// the LLM: {probability, side, confidence, note}.
+type researchEstimate struct {
+	Probability float64 `json:"probability"`
+	Side        string  `json:"side"`
+	Confidence  float64 `json:"confidence"`
+	Note        string  `json:"note,omitempty"`
+}
+
+// generateStructuredGrounding asks the communicator (gemma) for a strict JSON
+// probability estimate with optional Google Search grounding. Exact extraction
+// instead of prose parsing: the model must emit {probability, side, confidence}.
+func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prompt string, priority, grounding bool) (researchEstimate, error) {
+	schema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"probability": {Type: genai.TypeNumber, Description: "0..1 probability the market resolves YES", Minimum: floatPtr(0), Maximum: floatPtr(1)},
+			"side":        {Type: genai.TypeString, Enum: []string{"yes", "no"}},
+			"confidence":  {Type: genai.TypeNumber, Description: "0..1 confidence in this call", Minimum: floatPtr(0), Maximum: floatPtr(1)},
+			"note":        {Type: genai.TypeString, Description: "one sentence rationale"},
+		},
+		Required: []string{"probability", "side", "confidence"},
+	}
+	cfg := &genai.GenerateContentConfig{
+		MaxOutputTokens:  128,
+		ResponseMIMEType: "application/json",
+		ResponseSchema:   schema,
+	}
+	if priority {
+		cfg.ServiceTier = genai.ServiceTierPriority
+	}
+	if grounding {
+		cfg.Tools = []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{}}}
+	}
+	var est researchEstimate
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := r.client.Models.GenerateContent(ctx, "gemma-4-31b-it", genai.Text(prompt), cfg)
+		if err != nil {
+			lastErr = err
+			if strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), "429") {
+				time.Sleep(time.Duration(attempt+2) * time.Second)
+				continue
+			}
+			break
+		}
+		raw := partsToText(resp)
+		if r.verbose {
+			fmt.Fprintf(os.Stderr, "[GEMINI-RAW] %s\n", clipFirst(raw, 200))
+		}
+		if err := json.Unmarshal([]byte(raw), &est); err != nil {
+			lastErr = fmt.Errorf("structured parse: %w (%s)", err, clipFirst(raw, 60))
+			continue
+		}
+		if math.IsNaN(est.Probability) || est.Probability < 0 || est.Probability > 1 {
+			lastErr = fmt.Errorf("structured prob invalid: %v", est.Probability)
+			break
+		}
+		return est, nil
+	}
+	return est, lastErr
+}
+
+func floatPtr(f float64) *float64 { return &f }
+
+func clipFirst(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

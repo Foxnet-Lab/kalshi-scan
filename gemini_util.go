@@ -41,14 +41,59 @@ type scoreQLite struct {
 
 // ---------- prompt builders ----------
 
+// researchContextPrompt builds a rich oracle context from the live book plus
+// any external observations in the agent space (temperature, price, odds...).
 func researchContextPrompt(t TargetMarket, b BookSnapshot) string {
-	return fmt.Sprintf("Kalshi market %s (series %s, category %s). "+
-		"Current book: yes_bid=%.3f yes_ask(implied)=%.3f no_bid=%.3f. "+
-		"Strike/all context: %v. Close: %s.",
+	yesBid := fOr0(b.YesBid)
+	yesAsk := fOr0(b.YesAsk)
+	noBid := fOr0(b.NoBid)
+	noAsk := fOr0(b.NoAsk)
+	mid := bookMid(b)
+	spread := 0.0
+	if yesAsk > yesBid {
+		spread = yesAsk - yesBid
+	}
+	bookSum := yesBid + noBid
+	depth := b.YesDepth + b.NoDepth
+
+	oracleHints := make([]string, 0)
+	for _, obs := range agentSpaceObservations(t) {
+		oracleHints = append(oracleHints, fmt.Sprintf("%s=%.4g%s", obs.Key, obs.Value, obs.Text))
+	}
+	var orb string
+	if len(oracleHints) > 0 {
+		orb = "\nOracle observations: " + strings.Join(oracleHints, "; ") + "."
+	}
+
+	return fmt.Sprintf("Kalshi market %s (series %s, category %s).\n"+
+		"LIVE BOOK: yes_bid=%.3f yes_ask=%.3f no_bid=%.3f no_ask=%.3f mid=%.3f spread=%.3f depth=%.0f "+
+		"book_sum=%.4f. Strike=%.3f. Close=%s.%s\n",
 		t.Ticker, t.Series, t.Category,
-		fOr0(b.YesBid), fOr0(b.YesAsk), fOr0(b.NoBid),
-		t.Strike, t.CloseTime.UTC().Format("15:04 Jan 02"),
-	)
+		yesBid, yesAsk, noBid, noAsk, mid, spread, depth, bookSum, t.Strike,
+		t.CloseTime.UTC().Format("15:04 Jan 02"), orb)
+}
+
+// currentSpace is the shared agent space; set at dual-agent startup.
+var currentSpace func() *AgentSpace
+
+// agentSpaceObservations returns observations whose key references the market
+// series, so weather/temp/price oracles can steer the read.
+func agentSpaceObservations(t TargetMarket) []FeedObservation {
+	if currentSpace == nil {
+		return nil
+	}
+	space := currentSpace()
+	if space == nil {
+		return nil
+	}
+	var out []FeedObservation
+	for _, obs := range space.GetAllObservations() {
+		if strings.Contains(obs.FeedID, t.Series) || strings.Contains(obs.Key, t.Series) ||
+			strings.EqualFold(obs.FeedID, t.Feed) || strings.EqualFold(obs.Key, t.FeedKey) {
+			out = append(out, obs)
+		}
+	}
+	return out
 }
 
 func researcherPrompt(ctx string) string {

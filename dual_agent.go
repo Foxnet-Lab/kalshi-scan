@@ -232,6 +232,8 @@ func runDualAgentMode(o dualAgentOpts) {
 		fmt.Fprintln(os.Stderr, "schema target file currently empty (progressive sync in flight); waiting for first streaming flush")
 	}
 	currentSchemaTargets = o.schemaTargets
+	sp := space
+	currentSpace = func() *AgentSpace { return sp }
 	// Production rule: every schema/file target must be verified against the
 	// exchange before the executor will trade it; prototype tickers never ship
 	// in the binary.
