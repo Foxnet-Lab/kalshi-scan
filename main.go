@@ -422,6 +422,7 @@ func main() {
 	agentDuration := flag.Duration("agent-duration", 15*time.Second, "runtime duration for dual-agent prototype")
 	agentSpaceFile := flag.String("space-file", defaultKalshiHome()+"/data/agent_space.json", "file path for common agent space state")
 	tuiEnabled := flag.Bool("tui", true, "dual-agent: render live dashboard at the bottom of the terminal (auto-disables on non-TTY)")
+	tuiTick := flag.Duration("tui-tick", 1500*time.Millisecond, "TUI dashboard redraw interval (higher = calmer under tmux; 500ms is snappy but can tear)")
 	schemaTargets := flag.String("targets-from-schema", "", "use GUARANTEED/TIGHT markets from schema JSON as targets")
 	geminiKey := flag.String("gemini-key", os.Getenv("GEMINI_API_KEY"), "AI Studio key for the primary Gemini research pipeline (enables it)")
 	geminiPoll := flag.Duration("gemini-poll", 20*time.Second, "Gemini researcher poll interval")
@@ -512,6 +513,7 @@ func main() {
 			duration:        *agentDuration,
 			spaceFile:       *agentSpaceFile,
 			tui:             *tuiEnabled,
+			tuiTick:         *tuiTick,
 			targetFile:      *tickersFlag,
 			schemaTargets:   *schemaTargets,
 			maxOrderSize:    *maxOrderSize,

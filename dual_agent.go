@@ -31,6 +31,7 @@ type dualAgentOpts struct {
 	geminiVerLvl    float64
 	wsBooks         bool
 	tui             bool
+	tuiTick         time.Duration
 	vectorInfer     bool
 	vectorStore     string
 	vectorK         int
@@ -316,7 +317,15 @@ func runDualAgentMode(o dualAgentOpts) {
 	}
 	// fmt.Printf(...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), o.duration)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if o.duration <= 0 {
+		// duration 0 = run forever (no teardown/restart).
+		ctx, cancel = context.WithCancel(context.Background())
+		fmt.Fprintln(os.Stderr, "agent duration 0: running until terminated")
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), o.duration)
+	}
 	defer cancel()
 
 	// Seed the shared space synchronously so the executor has data at t=0.
@@ -360,8 +369,12 @@ func runDualAgentMode(o dualAgentOpts) {
 	if o.tui {
 		tui = NewTUI(space, store, true)
 		if tui.enabled {
+			tick := o.tuiTick
+			if tick <= 0 {
+				tick = 500 * time.Millisecond
+			}
 			go tui.Pump()
-			go tui.RenderLoop(500 * time.Millisecond)
+			go tui.RenderLoop(tick)
 			// fmt.Println(...)
 		}
 	}

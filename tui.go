@@ -45,6 +45,7 @@ type TUI struct {
 	placed, pulled, filled int
 	renders                int
 	lastLines              int
+	lastFrame              string
 	cachedBrier            float64
 	cachedHeld             int
 	lastBrierUpdate        time.Time
@@ -148,7 +149,8 @@ func (t *TUI) render() {
 	}
 
 	snap := t.space.Snapshot()
-	uptime := time.Since(t.start).Round(time.Second).String()
+	// Coarse clock so identical frames skip the wipe (anti-tearing).
+	uptime := time.Since(t.start).Round(5 * time.Second).String()
 	sigsCount := len(snap["signals"].(map[string]EnrichedSignal))
 	booksCount := len(snap["books"].(map[string]BookSnapshot))
 
@@ -234,8 +236,14 @@ func (t *TUI) render() {
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode,
 	// no Lipgloss-dependent cursor arithmetic, no blank GetSize branch.
-	fmt.Fprint(os.Stdout, "\033[2J\033[H")
-	fmt.Fprint(os.Stdout, strings.ReplaceAll(out, "\n", "\r\n"))
+	// Differential: skip the full clear+repaint when the frame is unchanged,
+	// which is the normal case between events and the source of alt-screen
+	// tearing under tmux.
+	if out != t.lastFrame {
+		fmt.Fprint(os.Stdout, "\033[2J\033[H")
+		fmt.Fprint(os.Stdout, strings.ReplaceAll(out, "\n", "\r\n"))
+		t.lastFrame = out
+	}
 	t.lastLines = len(strings.Split(out, "\n"))
 	t.renders++
 }
