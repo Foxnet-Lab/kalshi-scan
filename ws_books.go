@@ -53,7 +53,7 @@ func (h *WSBookHub) SetTickers(tickers []string) {
 	h.mu.Unlock()
 	h.resubscribe(list)
 	if n > 0 {
-		fmt.Printf("[WS-BOOKS] stream set -> %d markets (buffered)\n", len(list))
+		fmt.Fprintf(os.Stderr, "[WS-BOOKS] stream set -> %d markets (buffered)\n", len(list))
 	}
 }
 
@@ -72,7 +72,7 @@ func (h *WSBookHub) AddTickers(tickers []string) {
 	h.mu.Unlock()
 	h.resubscribe(list)
 	if added > 0 {
-		fmt.Printf("[WS-BOOKS] stream +%d -> %d markets (buffered)\n", added, len(list))
+		fmt.Fprintf(os.Stderr, "[WS-BOOKS] stream +%d -> %d markets (buffered)\n", added, len(list))
 	}
 }
 

@@ -235,7 +235,7 @@ func proxySchemaReload(ctx context.Context, schemaPath string, seeded []TargetMa
 			wsHub.SetTickers(all)
 		}
 		if len(fresh) > 0 {
-			fmt.Printf("[SCHEMA-RELOAD] +%d new targets from progressive sync (stream=%d)\n", len(fresh), len(all))
+			fmt.Fprintf(os.Stderr, "[SCHEMA-RELOAD] +%d new targets from progressive sync (stream=%d)\n", len(fresh), len(all))
 		}
 	}
 }

@@ -554,7 +554,7 @@ func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prom
 			return researchEstimate{}, err
 		}
 		if r.verbose {
-			fmt.Fprintf(os.Stderr, "[GEMINI-RAW] %s (%s)\n", clipFirst(raw, 200), used)
+			fmt.Fprintf(os.Stderr, "[COMMUNICATOR] %s (%s)\n", clipFirst(raw, 200), used)
 		}
 		obj, err := extractJSONObject(raw)
 		if err != nil {
@@ -606,7 +606,7 @@ func (r *geminiResearcher) generateStructuredGrounding(ctx context.Context, prom
 		}
 		raw := partsToText(resp)
 		if r.verbose {
-			fmt.Fprintf(os.Stderr, "[GEMINI-RAW] %s\n", clipFirst(raw, 200))
+			fmt.Fprintf(os.Stderr, "[COMMUNICATOR] %s\n", clipFirst(raw, 200))
 		}
 		if err := json.Unmarshal([]byte(raw), &est); err != nil {
 			lastErr = fmt.Errorf("structured parse: %w (%s)", err, clipFirst(raw, 60))

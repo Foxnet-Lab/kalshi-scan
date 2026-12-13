@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"time"
 )
 
@@ -26,6 +27,8 @@ type InferenceAgent struct {
 	lastSnap            map[string]time.Time
 	platt               Platt
 	steps               int
+	// lastEmbedLog throttles the [EMBEDDER] agent-page feed (~1 line / 5s).
+	lastEmbedLog time.Time
 }
 
 type InferenceOpts struct {
@@ -144,6 +147,14 @@ func (a *InferenceAgent) Step() {
 		}
 		a.lastSnap[sig.Ticker] = now
 
+		// EMBEDDER row feed: one throttled line per 5s (agent page streams live
+		// embedding activity without flooding on thousands of markets).
+		if time.Since(a.lastEmbedLog) > 5*time.Second {
+			a.lastEmbedLog = time.Now()
+			fmt.Fprintf(os.Stderr, "[EMBEDDER] snapshot %s src=%s bid=%.3f ask=%.3f depth=%.0f\n",
+				sig.Ticker, sig.Source, yesBid, yesAsk, yesDepth+noDepth)
+		}
+
 		hours := 1.0
 		if !sig.ExpiresAt.IsZero() {
 			hours = math.Max(0.02, sig.ExpiresAt.Sub(now).Hours())
@@ -249,7 +260,8 @@ func (a *InferenceAgent) Step() {
 			ExpiresAt:     sig.ExpiresAt,
 		}
 		a.space.PublishSignal(out)
-		// 		fmt.Printf("[VECTOR] %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n", sig.Ticker, calibrated, price, edge, neighbors)
+		fmt.Fprintf(os.Stderr, "[EMBEDDER] infer %s p=%.3f ask=%.2f edge=%+.3f neighbors=%d\n",
+			sig.Ticker, calibrated, price, edge, neighbors)
 	}
 
 	if a.path != "" && a.steps%150 == 0 {
