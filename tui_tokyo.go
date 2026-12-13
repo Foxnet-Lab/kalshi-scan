@@ -323,9 +323,9 @@ func renderAgentOutputPage(boxWidth, paneHeight int, lines []agentLine) string {
 		inner = 40
 	}
 
-	// Grid: each 10-line chunk needs ~60 columns; prefer 1 readable column and
+	// Grid: each 6-line chunk needs ~60 columns; prefer 1 readable column and
 	// allow 2 only on very wide panes.
-	const fixedBlockLines = 10
+	const fixedBlockLines = 6
 	minChunkW := 60
 	cols := inner / minChunkW
 	if cols < 1 {
