@@ -49,8 +49,11 @@ type TUI struct {
 	keysDone chan struct{}
 	// resize tracking: last drawn geometry + a full-clear flag when the pane
 	// changed, so a resize never leaves wrapped residue that eats the border.
+	// lastResize marks the most recent SIGWINCH so render() can hold the last
+	// good frame while tmux reports intermediate/false sizes mid-drag.
 	lastW, lastH int
 	clearNext    bool
+	lastResize   time.Time
 	// counters
 	placed, pulled, filled int
 	renders                int
@@ -197,13 +200,17 @@ func (t *TUI) RenderLoop(interval time.Duration) {
 
 	go t.readKeys()
 
-	// Redraw immediately when the terminal resizes (pane drag / split / zoom),
-	// not just on the heartbeat tick — a stale frame wrapped at the old width
-	// otherwise shreds the box border.
+	// Redraw when the terminal resizes (pane drag / split / zoom), but never
+	// at the instant SIGWINCH lands: tmux reports intermediate/false sizes
+	// while a drag is in flight, so coalesce signals and query the size only
+	// once the flurry has been quiet for ~200ms — then repaint once, on the
+	// settled geometry. (The heartbeat tick still renders meanwhile, but
+	// render() holds the last good frame while signals are live.)
 	resizeCh := make(chan os.Signal, 1)
 	signal.Notify(resizeCh, syscall.SIGWINCH)
 	defer signal.Stop(resizeCh)
 
+	var settle *time.Timer
 	tk := time.NewTicker(interval)
 	defer tk.Stop()
 	for {
@@ -216,7 +223,14 @@ func (t *TUI) RenderLoop(interval time.Duration) {
 		case <-t.redraw:
 			t.render()
 		case <-resizeCh:
-			t.redrawNow()
+			t.mu.Lock()
+			t.lastResize = time.Now()
+			t.mu.Unlock()
+			if settle == nil {
+				settle = time.AfterFunc(200*time.Millisecond, func() { t.redrawNow() })
+			} else {
+				settle.Reset(200 * time.Millisecond)
+			}
 		}
 	}
 }
@@ -387,14 +401,26 @@ func (t *TUI) render() {
 	defer t.mu.Unlock()
 
 	w, h, err := term.GetSize(t.fd)
-	if err != nil || w <= 20 {
-		w = 79
-	}
-	if h < 10 {
-		h = 39
+	// tmux can report false/intermediate sizes while a pane drag is in flight
+	// and a SIGWINCH can land before the pty has settled. Never commit an
+	// implausible read (err, too small) as the next geometry — that is what
+	// shreds the box border mid-drag. Hold the last good frame instead.
+	switch {
+	case err == nil && w >= 24 && h >= 9:
+		// plausible: use as-is
+	case t.lastW > 0:
+		w, h = t.lastW, t.lastH
+	default:
+		w, h = 79, 39
 	}
 	// Detect a geometry change: a pane resize must trigger a FULL clear so the
 	// pre-resize frame (wrapped at the old width) can't shred the left border.
+	// While SIGWINCHes are still arriving (or were sent <150ms ago), keep the
+	// previous frame — a mid-drag read is often a false resolution; the
+	// settled repaint fires ~200ms after the last signal.
+	if time.Since(t.lastResize) < 150*time.Millisecond && t.lastW > 0 {
+		w, h = t.lastW, t.lastH
+	}
 	if w != t.lastW || h != t.lastH {
 		t.clearNext = true
 		t.lastW = w
