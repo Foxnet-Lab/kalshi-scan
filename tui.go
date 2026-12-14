@@ -3,9 +3,11 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -45,6 +47,10 @@ type TUI struct {
 	page     int
 	redraw   chan struct{}
 	keysDone chan struct{}
+	// resize tracking: last drawn geometry + a full-clear flag when the pane
+	// changed, so a resize never leaves wrapped residue that eats the border.
+	lastW, lastH int
+	clearNext    bool
 	// counters
 	placed, pulled, filled int
 	renders                int
@@ -191,6 +197,13 @@ func (t *TUI) RenderLoop(interval time.Duration) {
 
 	go t.readKeys()
 
+	// Redraw immediately when the terminal resizes (pane drag / split / zoom),
+	// not just on the heartbeat tick — a stale frame wrapped at the old width
+	// otherwise shreds the box border.
+	resizeCh := make(chan os.Signal, 1)
+	signal.Notify(resizeCh, syscall.SIGWINCH)
+	defer signal.Stop(resizeCh)
+
 	tk := time.NewTicker(interval)
 	defer tk.Stop()
 	for {
@@ -202,7 +215,21 @@ func (t *TUI) RenderLoop(interval time.Duration) {
 			t.render()
 		case <-t.redraw:
 			t.render()
+		case <-resizeCh:
+			t.redrawNow()
 		}
+	}
+}
+
+// redrawNow marks the next paint as a full clear (wipes any pre-resize residue
+// that wrapped into the border) and forces an immediate repaint.
+func (t *TUI) redrawNow() {
+	t.mu.Lock()
+	t.clearNext = true
+	t.mu.Unlock()
+	select {
+	case t.redraw <- struct{}{}:
+	default:
 	}
 }
 
@@ -366,6 +393,13 @@ func (t *TUI) render() {
 	if h < 10 {
 		h = 39
 	}
+	// Detect a geometry change: a pane resize must trigger a FULL clear so the
+	// pre-resize frame (wrapped at the old width) can't shred the left border.
+	if w != t.lastW || h != t.lastH {
+		t.clearNext = true
+		t.lastW = w
+		t.lastH = h
+	}
 
 	snap := t.space.Snapshot()
 	// Heartbeat clock: updates every second so the panel reads as alive.
@@ -524,10 +558,14 @@ func (t *TUI) render() {
 
 	// Fixed alternate-screen frame. No log-stream interleaving, no raw mode.
 	// Overwrite-in-place: home the cursor, paint, then clear from the cursor
-	// to the end of the screen. No full-screen 2J blank per tick (that blank is
-	// the visible teardown). Differential: skip even that when the frame is
-	// byte-identical.
-	if t.lastFrame != outFinal {
+	// to the end of the screen. On a pane resize do a FULL 2J clear first so
+	// the stale (old-width, auto-wrapped) frame can't leave residue that eats
+	// the box border. Differential: skip repaint when the frame is identical.
+	if t.lastFrame != outFinal || t.clearNext {
+		if t.clearNext {
+			fmt.Fprint(os.Stdout, "\033[2J")
+			t.clearNext = false
+		}
 		fmt.Fprint(os.Stdout, "\033[H")
 		fmt.Fprint(os.Stdout, strings.ReplaceAll(outFinal, "\n", "\r\n"))
 		fmt.Fprint(os.Stdout, "\033[J")
